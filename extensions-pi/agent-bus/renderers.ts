@@ -7,12 +7,13 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, MouseRegion, Text, truncateToWidth } from "@earendil-works/pi-tui";
 
-export type AgentBusToolAction = "list" | "send" | "kill";
+export type AgentBusToolAction = "list" | "send" | "rename" | "kill";
 
 export interface AgentBusToolDetails {
 	summary?: string;
 	bus?: string;
 	name?: string;
+	previousName?: string;
 	to?: string;
 	delivered?: string[];
 	compacting?: string[];
@@ -54,12 +55,15 @@ function previewComponent(text: string, theme: Theme, keep: "start" | "end"): Co
 export function createAgentToolRenderers(action: AgentBusToolAction): ToolRenderers {
 	return {
 		renderCall(args, theme, context) {
-			const input = (args ?? {}) as { to?: unknown; message?: unknown; reason?: unknown };
+			const input = (args ?? {}) as { to?: unknown; message?: unknown; name?: unknown; reason?: unknown };
 			let title = `agent ${action}`;
 			const metadata: string[] = [];
 			if (action === "send") {
 				const to = textArg(input.to);
 				title += ` ${to ?? "..."}`;
+			} else if (action === "rename") {
+				const next = textArg(input.name);
+				if (next) metadata.push(`→ ${JSON.stringify(next)}`);
 			} else if (action === "kill") {
 				const reason = textArg(input.reason);
 				if (reason) metadata.push(reason);
@@ -88,7 +92,7 @@ export function createAgentToolRenderers(action: AgentBusToolAction): ToolRender
 				: content;
 			const output = options.expanded ? content : summary;
 			const fallback = options.isPartial
-				? `${action === "list" ? "listing" : action === "send" ? "sending" : "shutting down"}...`
+				? `${action === "list" ? "listing" : action === "send" ? "sending" : action === "rename" ? "renaming" : "shutting down"}...`
 				: "(no output)";
 			const styled = (output || fallback)
 				.split("\n")

@@ -60,6 +60,7 @@ test("agent-bus extension through the real pi loader", { skip: !sdkPath }, async
 		globalThis.__piAgentBus?.client?.close();
 		if (globalThis.__piAgentBus) globalThis.__piAgentBus.client = undefined;
 		delete globalThis.__agentBusTestProbe;
+		delete globalThis.__agentBusRenames;
 		if (previousRuntime === undefined) delete process.env.XDG_RUNTIME_DIR;
 		else process.env.XDG_RUNTIME_DIR = previousRuntime;
 		if (previousBus === undefined) delete process.env.PI_AGENT_BUS;
@@ -74,6 +75,10 @@ test("agent-bus extension through the real pi loader", { skip: !sdkPath }, async
 	writeFileSync(
 		probeExt,
 		`export default function (pi) {
+			globalThis.__agentBusRenames = [];
+			pi.events.on("pi.agent-bus:renamed", (ev) => {
+				globalThis.__agentBusRenames.push(ev);
+			});
 			globalThis.__agentBusTestProbe = (channel) => {
 				let found;
 				pi.events.emit(channel, (p) => { found = p; });
@@ -154,9 +159,10 @@ test("agent-bus extension through the real pi loader", { skip: !sdkPath }, async
 	const deliveredMail = [];
 	globalThis.__piAgentBus.deliver = (mail) => deliveredMail.push(mail);
 
-	// 1. Only the 3 pure communication/self-kill tools exist; no spawn tool; zero footer usage.
+	// 1. Only the 4 pure communication/identity/self-kill tools exist; no spawn tool; zero footer usage.
 	assert.ok(session.getToolDefinition("agent_list"));
 	assert.ok(session.getToolDefinition("agent_send"));
+	assert.ok(session.getToolDefinition("agent_rename"));
 	assert.ok(session.getToolDefinition("agent_kill"));
 	assert.equal(session.getToolDefinition("agent_spawn"), undefined);
 	assert.equal(session.getToolDefinition("agent_stop"), undefined);
@@ -258,12 +264,24 @@ test("agent-bus extension through the real pi loader", { skip: !sdkPath }, async
 	assert.equal(clickRes.handled, true);
 	assert.ok(mailComp.render(60).length > collapsed.length);
 
-	// 7. /agents commands: list, name, send, bus.
+	// 7. agent_rename tool + /agents commands emit pi.agent-bus:renamed and migrate peer identity.
+	const renamedTool = await call("agent_rename", "r1", { name: "worker-phase2" });
+	assert.equal(renamedTool.details.name, "worker-phase2");
+	assert.equal(provider.getName(), "worker-phase2");
+	assert.equal(globalThis.__agentBusRenames.length, 1);
+	assert.deepEqual(globalThis.__agentBusRenames[0], {
+		bus: "default",
+		oldName: expectedName,
+		newName: "worker-phase2",
+	});
+
 	const agentsCmd = runner.getCommand("agents");
 	const cmdCtx = runner.createCommandContext();
 	notifications.length = 0;
 	await agentsCmd.handler("name leader", cmdCtx);
 	assert.equal(provider.getName(), "leader");
+	assert.equal(globalThis.__agentBusRenames.length, 2);
+	assert.equal(globalThis.__agentBusRenames[1].newName, "leader");
 	await agentsCmd.handler("send ~/dev/peer-worker ping-from-cmd", cmdCtx);
 	await waitFor(() => peerReceived.some((m) => m.message === "ping-from-cmd"));
 

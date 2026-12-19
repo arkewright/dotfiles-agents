@@ -34,12 +34,21 @@ import { createAgentMailMessageRenderer, createAgentToolRenderers } from "./rend
 
 /** Synchronous discovery channel on `pi.events` for optional cross-extension inspection. */
 export const AGENT_BUS_CHANNEL = "pi.agent-bus:get";
+/** Broadcast event emitted on `pi.events` whenever this agent's bus name changes. */
+export const AGENT_BUS_RENAMED_CHANNEL = "pi.agent-bus:renamed";
+
+export interface AgentBusRenamedEvent {
+	bus: string;
+	oldName: string;
+	newName: string;
+}
 
 export interface AgentBusProvider {
 	getBus(): string;
 	getName(): string;
 	listPeers(): PeerRecord[];
 	send(to: string, message: string): SendMailResult;
+	rename(newName: string): string;
 }
 
 export type AgentBusProviderReply = (provider: AgentBusProvider) => void;
@@ -104,8 +113,8 @@ function busGuideline(client: AgentBusClient): string {
 	const parentPart = parent ? ` (parent: ${JSON.stringify(parent)})` : "";
 	return (
 		`Agent bus ${JSON.stringify(client.bus)}: your agent name is ${JSON.stringify(client.name)}${parentPart}. ` +
-		"Use agent_list to see online Pi peers, agent_send to exchange messages with peers, and agent_kill " +
-		"to gracefully shut down yourself once your assigned task is complete and exiting is intended. " +
+		"Use agent_list to see online Pi peers, agent_send to message peers, agent_rename to update your own name when needed, " +
+		"and agent_kill to gracefully shut down yourself once your assigned task is complete and exiting is intended. " +
 		"Do not send pure acknowledgment replies to avoid message loops."
 	);
 }
@@ -209,11 +218,25 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 		throw new Error("Agent bus is not active.");
 	}
 
+	function renameClient(client: AgentBusClient, newName: string): { oldName: string; newName: string } {
+		const oldName = client.name;
+		const updated = client.rename(newName);
+		if (updated !== oldName) {
+			pi.events.emit(AGENT_BUS_RENAMED_CHANNEL, {
+				bus: client.bus,
+				oldName,
+				newName: updated,
+			} satisfies AgentBusRenamedEvent);
+		}
+		return { oldName, newName: updated };
+	}
+
 	const provider: AgentBusProvider = {
 		getBus: () => requireClient().bus,
 		getName: () => requireClient().name,
 		listPeers: () => requireClient().listPeers(),
 		send: (to, message) => requireClient().send(to, message),
+		rename: (newName) => renameClient(requireClient(), newName).newName,
 	};
 
 	pi.events.on(AGENT_BUS_CHANNEL, (reply) => {
@@ -387,6 +410,38 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerTool({
+		name: "agent_rename",
+		label: "agent_rename",
+		description:
+			"Atomically rename THIS agent on the shared agent bus (migrates unread mail and notifies " +
+			"local extensions such as jobs so job/tmux window names stay in sync). Names must be non-empty " +
+			'with no whitespace and cannot be "*".',
+		parameters: Type.Object({
+			name: Type.String({ description: "New unique name for this agent on the bus." }),
+		}),
+		...createAgentToolRenderers("rename"),
+		async execute(_toolCallId, params: { name: string }, _signal, _onUpdate, ctx: ExtensionToolContext) {
+			activeCtx = ctx;
+			const client = ensureClient(ctx);
+			const { oldName, newName } = renameClient(client, params.name);
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Renamed agent on bus ${JSON.stringify(client.bus)} from ${JSON.stringify(oldName)} to ${JSON.stringify(newName)}.`,
+					},
+				],
+				details: {
+					bus: client.bus,
+					previousName: oldName,
+					name: newName,
+					summary: `${JSON.stringify(oldName)} → ${JSON.stringify(newName)}`,
+				},
+			};
+		},
+	});
+
+	pi.registerTool({
 		name: "agent_kill",
 		label: "agent_kill",
 		description:
@@ -494,7 +549,7 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				try {
-					const renamed = client.rename(rest);
+					const { newName: renamed } = renameClient(client, rest);
 					notify(ctx, `Agent renamed to ${renamed} (bus: ${client.bus}).`, "info");
 				} catch (error) {
 					notify(ctx, error instanceof Error ? error.message : String(error), "error");

@@ -33,6 +33,7 @@ spawn tool, and zero footer status footprint.
 | --- | --- |
 | `agent_list` | List live peers on the current bus (`status`: `idle` / `busy` / `compacting`, cwd, model). |
 | `agent_send` | Send a message to a named peer or `"*"` broadcast (per-pair rate limit: 10/60s, configurable via `PI_AGENT_BUS_RATE_LIMIT`, `0` disables). |
+| `agent_rename` | Atomically rename **this** agent on the bus (migrates unread mail and emits `pi.agent-bus:renamed` so sibling extensions stay in sync without tight coupling). |
 | `agent_kill` | Gracefully shut down **this** Pi process itself (unregisters from the bus immediately and calls `ctx.shutdown()`). |
 | `/agents` | List bus, own name, and live peers. |
 | `/agents name <newName>` | Atomically rename self and migrate unread mail. |
