@@ -4,7 +4,16 @@ import { CostLedger, publish, sessionPath } from "./ledger.ts";
 import { installPresentation, SUMMARY } from "./presentation.ts";
 
 /** Pi versions whose SessionManager routes every append through a synchronous `_appendEntry`. */
-const ADAPTER_VERSIONS = ["1.0.4", "1.1.0", "1.2.0"];
+const LEGACY_ADAPTER_VERSIONS = ["1.0.4", "1.1.0", "1.2.0"];
+
+export function isSupportedPiVersion(version: string): boolean {
+	if (LEGACY_ADAPTER_VERSIONS.includes(version)) return true;
+	const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version);
+	if (!match) return false;
+	const major = Number(match[1]);
+	const minor = Number(match[2]);
+	return major > 1 || (major === 1 && minor >= 10);
+}
 
 export default function subagentCost(pi: ExtensionAPI): void {
 	installPresentation();
@@ -79,8 +88,8 @@ function startPublisher(pi: ExtensionAPI, ctx: ExtensionContext, childFile: stri
 	const parent = sessionPath(existing?.registration.parentSessionFile ?? inheritedParent!);
 	if (parent === childFile) return;
 	// No post-append extension event covers cache warming/arbitrary usage in this host version.
-	if (!ADAPTER_VERSIONS.includes(VERSION)) {
-		throw new Error(`Append adapter supports Pi ${ADAPTER_VERSIONS.join(", ")}, found ${VERSION}; update subagent-cost`);
+	if (!isSupportedPiVersion(VERSION)) {
+		throw new Error(`Append adapter supports Pi ${LEGACY_ADAPTER_VERSIONS.join(", ")}, or >=1.10.0, found ${VERSION}; update subagent-cost`);
 	}
 	const registration: Registration = existing?.registration ?? {
 		childSessionFile: childFile,

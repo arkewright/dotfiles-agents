@@ -3,9 +3,9 @@ import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, s
 import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import extension from "../index.ts";
+import extension, { isSupportedPiVersion } from "../index.ts";
 import { CostPublisher, entryCost, observeAppends, REGISTRATION, registrationIn } from "../accounting.ts";
-import { CostLedger, ledgerDirectory, publish, recordName } from "../ledger.ts";
+import { CostLedger, ledgerDirectory, publish, recordName, sessionPath } from "../ledger.ts";
 import { SUMMARY } from "../presentation.ts";
 
 const scratch = process.env.PI_SCRATCHPAD_DIR;
@@ -304,4 +304,33 @@ test("publication failure retries the cumulative total; reporting failures never
 	assert.equal(ledger.summary().costUSD, 1);
 	assert.doesNotThrow(() => ledger.watcher.emit("error", new Error("watch failure")));
 	assert.doesNotThrow(() => ledger.reconcile());
+});
+
+test("lazy session directories are created safely and version check accepts >=1.10.0", async (t) => {
+	const dir = fixture(t);
+	const nestedSessionDir = join(dir, "sessions", "--new-cwd--");
+	const sm = SessionManager.create(dir, nestedSessionDir, { id: "lazy-parent" });
+	// Pi 1.10+ does not create nestedSessionDir until the first conversation message.
+	const p = run(sm);
+	t.after(p.stop);
+	assert.deepEqual(p.notices, []);
+	const child = manager(dir, "lazy-child");
+	const c = run(child, sm.getSessionFile());
+	t.after(c.stop);
+	assert.deepEqual(c.notices, []);
+	child.appendMessage(assistant(1.5));
+	await waitFor(() => p.summary().costUSD === 1.5);
+	assert.deepEqual(p.summary(), { costUSD: 1.5, count: 1 });
+
+	// Missing parent under a symlinked ancestor still resolves canonically without throwing ENOENT.
+	const aliasRoot = join(dir, "alias-root");
+	symlinkSync(dir, aliasRoot);
+	assert.equal(sessionPath(join(aliasRoot, "no-such", "sub", "s.jsonl")), join(sessionPath(dir), "no-such", "sub", "s.jsonl"));
+
+	for (const v of ["1.0.4", "1.1.0", "1.2.0", "1.10.0", "1.10.1", "1.11.0", "1.10.0-beta.1", "2.0.0"]) {
+		assert.equal(isSupportedPiVersion(v), true, `expected ${v} to be supported`);
+	}
+	for (const v of ["0.9.0", "1.3.0", "1.9.9", "invalid", ""]) {
+		assert.equal(isSupportedPiVersion(v), false, `expected ${v} to be rejected`);
+	}
 });

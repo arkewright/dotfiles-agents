@@ -28,6 +28,10 @@ Locally customized files (update as local edits are added or removed):
 - `AGENTS/AGENTS.md`:
   - Changed the first rule under `## Communication` to default to minimalist replies unless the user includes `fu` in the request.
   - Appended `## Behavior Contract` (`ro`/`rw`/`yolo` automation levels, documentation/command/plaintext-password rules, and Markdown link formatting rule).
+- `extensions-pi/subagent-cost/`:
+  - `ledger.ts`: walk up to nearest existing ancestor in `sessionPath()` and safely create missing parent session directories in `prepareDirectory()` for Pi 1.10+ lazy session directory creation.
+  - `index.ts`: replaced exact `ADAPTER_VERSIONS` check with `isSupportedPiVersion()` allowing legacy `1.0.4`/`1.1.0`/`1.2.0` and all versions `>=1.10.0`.
+  - `tests/accounting.test.mjs`: added coverage for lazy session directories and `isSupportedPiVersion()`.
 
 Local-only components (not from upstream; leave untouched during sync):
 - `AGENTS/SYSTEM.md`: custom Pi system prompt (with `<docs>` extracted into `skills-pi/pi-docs`).

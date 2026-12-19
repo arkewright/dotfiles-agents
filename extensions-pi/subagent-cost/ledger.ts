@@ -17,11 +17,21 @@ const MAX_PENDING = 1024;
 
 export function sessionPath(path: string): string {
 	if (!isAbsolute(path)) throw new Error("Expected an absolute session path");
-	const absolute = resolve(path);
-	try { return realpathSync(absolute); }
-	catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-	// New Pi sessions have a path before the first conversation writes the file.
-	return join(realpathSync(dirname(absolute)), basename(absolute));
+	let current = resolve(path);
+	const tail: string[] = [];
+	while (true) {
+		try {
+			const resolved = realpathSync(current);
+			return tail.length ? join(resolved, ...tail.reverse()) : resolved;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		// Pi 1.10+ creates sessions/<encoded-cwd>/ lazily when the first conversation message persists.
+		const parent = dirname(current);
+		if (parent === current) throw new Error(`Session path root does not exist: ${path}`);
+		tail.push(basename(current));
+		current = parent;
+	}
 }
 
 function checkDirectory(path: string, privateAccess: boolean) {
@@ -33,12 +43,35 @@ function checkDirectory(path: string, privateAccess: boolean) {
 	return stat;
 }
 
+function ensureParentDirectory(dir: string): void {
+	const missing: string[] = [];
+	let current = dir;
+	while (true) {
+		try {
+			checkDirectory(current, false);
+			break;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			const parent = dirname(current);
+			if (parent === current) throw error;
+			missing.push(current);
+			current = parent;
+		}
+	}
+	for (let i = missing.length - 1; i >= 0; i--) {
+		const target = missing[i]!;
+		try { mkdirSync(target, { mode: 0o755 }); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+		checkDirectory(target, false);
+	}
+}
+
 export function ledgerDirectory(parentSessionFile: string): string {
 	return `${parentSessionFile}.subagent-cost`;
 }
 
 export function prepareDirectory(parentSessionFile: string): string {
-	checkDirectory(dirname(parentSessionFile), false);
+	ensureParentDirectory(dirname(parentSessionFile));
 	const directory = ledgerDirectory(parentSessionFile);
 	try { mkdirSync(directory, { mode: 0o700 }); }
 	catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
