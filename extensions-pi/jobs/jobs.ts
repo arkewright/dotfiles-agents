@@ -14,13 +14,16 @@ import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
 	closeSync,
+	type FSWatcher,
 	lstatSync,
 	mkdirSync,
 	openSync,
+	readFileSync,
 	readSync,
 	rmdirSync,
 	rmSync,
 	statSync,
+	watch,
 	writeFileSync,
 } from "node:fs";
 import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
@@ -35,7 +38,7 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_UNIX_SOCKET_BYTES = 95;
 const RUNNER_CONNECT_TIMEOUT_MS = 10_000;
 const TMUX_CMD_TIMEOUT_MS = 5_000;
-const MAX_JOB_NAME_LEN = 64;
+const MAX_JOB_NAME_LEN = 200;
 
 const RUNNER_PATH = fileURLToPath(new URL("./tmux-runner.mjs", import.meta.url));
 
@@ -252,7 +255,10 @@ registry.tmuxQueue ??= Promise.resolve();
 registry.onChange ??= () => {};
 
 registry.onExit = () => {
-	for (const job of registry.jobs.values()) job.kill();
+	for (const job of registry.jobs.values()) {
+		job.stopNameWatch();
+		job.kill();
+	}
 	for (const pgid of registry.lingeringGroups) killGroup(pgid);
 
 	const tmux = registry.tmux;
@@ -595,6 +601,7 @@ export class Job {
 	nameVersion = 0;
 	readonly dir: string;
 	readonly startedAt: number;
+	readonly pty: boolean;
 	readonly tmuxSession: string;
 	readonly tmuxWindowId: string;
 	readonly tmuxSocket: string | undefined;
@@ -609,6 +616,7 @@ export class Job {
 	status: JobStatus | undefined;
 	readonly done: Promise<JobStatus>;
 	private control: ControlHandle;
+	private nameWatcher: FSWatcher | undefined;
 	private timedOut = false;
 	private killed = false;
 	private deadlineAt: number | undefined;
@@ -622,6 +630,7 @@ export class Job {
 			command: string;
 			name: string;
 			explicitName: boolean;
+			pty: boolean;
 			dir: string;
 			tmuxSession: string;
 			tmuxWindowId: string;
@@ -636,6 +645,7 @@ export class Job {
 		this.command = options.command;
 		this.name = options.name;
 		this.explicitName = options.explicitName;
+		this.pty = options.pty;
 		this.dir = options.dir;
 		this.startedAt = Date.now();
 		this.tmuxSession = options.tmuxSession;
@@ -652,11 +662,14 @@ export class Job {
 			const settle = (code: number | null, signal: NodeJS.Signals | null) => {
 				if (settled) return;
 				settled = true;
+				this.stopNameWatch();
 				if (this.deadline) clearTimeout(this.deadline);
 				this.deadline = undefined;
 				this.heartbeatAt = undefined;
 				if (options.reapGroup) killGroup(this.pid);
-				const leftRunning = !this.killed && !options.reapGroup && groupAlive(this.pid);
+				// In PTY mode, runnerPid === this.pid may still be finishing its socket.end() when
+				// reporting exit; don't flag the runner itself as a lingering process group.
+				const leftRunning = !this.pty && !this.killed && !options.reapGroup && groupAlive(this.pid);
 				if (leftRunning) registry.lingeringGroups.add(this.pid);
 				const status: JobStatus = { code, signal, timedOut: this.timedOut, leftRunning };
 				this.status = status;
@@ -726,6 +739,43 @@ export class Job {
 
 	get running(): boolean {
 		return this.status === undefined;
+	}
+
+	/** Watch `<dir>/name` so child processes (e.g. a subagent calling `agent_rename`) keep job & tmux names in sync. */
+	startNameWatch(): void {
+		if (this.nameWatcher || !this.running) return;
+		try {
+			this.nameWatcher = watch(this.dir, (_eventType, filename) => {
+				if (filename && filename !== "name") return;
+				this.syncNameFromFile();
+			});
+			this.nameWatcher.on("error", () => {});
+			this.nameWatcher.unref();
+		} catch {
+			// Best-effort watch.
+		}
+	}
+
+	stopNameWatch(): void {
+		if (!this.nameWatcher) return;
+		try {
+			this.nameWatcher.close();
+		} catch {}
+		this.nameWatcher = undefined;
+	}
+
+	syncNameFromFile(): void {
+		try {
+			const raw = readFileSync(this.namePath, "utf8");
+			const next = sanitizeJobName(raw);
+			if (!next || next === this.name) return;
+			this.name = next;
+			this.nameVersion++;
+			renameTmuxWindowSync(this.tmuxWindowId, next, this.tmuxSocket);
+			registry.onChange();
+		} catch {
+			// File may be mid-replace or removed.
+		}
 	}
 
 	/** Update both `job.name` and its tmux window name so they stay strictly identical. */
@@ -804,6 +854,8 @@ export interface StartJobOptions {
 	timeoutSeconds?: number;
 	/** Kill the job's process group when its shell exits. */
 	reapGroup?: boolean;
+	/** Give the command the tmux pane's native PTY (for interactive TUI apps like `pi`). */
+	pty?: boolean;
 }
 
 async function resolveShell(): Promise<ShellConfig> {
@@ -830,21 +882,28 @@ export async function startJob(options: StartJobOptions): Promise<Job> {
 	const explicitSanitized = options.name ? sanitizeJobName(options.name) : undefined;
 	const initialName = explicitSanitized ?? id.slice(0, 8);
 	const explicitName = explicitSanitized !== undefined;
+	const pty = options.pty === true;
 
 	const controlServer = await startControlServer(dir);
 	let opened: { session: TmuxSessionInfo; windowId: string } | undefined;
 
 	try {
+		const childEnv: NodeJS.ProcessEnv = {
+			...(options.env ?? process.env),
+			PI_JOB_ID: id,
+			PI_JOB_DIR: dir,
+		};
 		const runnerReady = controlServer.waitForRunner({
 			id,
 			name: initialName,
 			command: options.command,
 			cwd: options.cwd,
 			shell,
-			env: options.env ?? process.env,
+			env: childEnv,
 			stdoutPath,
 			stderrPath,
 			reapGroup: options.reapGroup ?? false,
+			pty,
 		});
 
 		opened = await openTmuxWindow({
@@ -861,6 +920,7 @@ export async function startJob(options: StartJobOptions): Promise<Job> {
 			command: options.command,
 			name: initialName,
 			explicitName,
+			pty,
 			dir,
 			tmuxSession: opened.session.sessionName,
 			tmuxWindowId: opened.windowId,
@@ -883,6 +943,7 @@ export async function startJob(options: StartJobOptions): Promise<Job> {
 		} catch {
 			// The job still runs; only companion files failed.
 		}
+		job.startNameWatch();
 
 		registry.jobs.set(id, job);
 		pruneJobs();

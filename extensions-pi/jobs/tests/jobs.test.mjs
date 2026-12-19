@@ -170,6 +170,52 @@ test("reuses the current tmux session without creating a new session when alread
 	}
 });
 
+test("pty mode gives child the tmux pane native PTY and syncs external $PI_JOB_DIR/name updates", async () => {
+	const outFile = join(base, "pty-check.json");
+	const scriptFile = join(base, "pty-probe.cjs");
+	writeFileSync(
+		scriptFile,
+		[
+			'const fs = require("node:fs");',
+			`fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({`,
+			"  inTTY: Boolean(process.stdin.isTTY),",
+			"  outTTY: Boolean(process.stdout.isTTY),",
+			"  jobId: process.env.PI_JOB_ID,",
+			"  jobDir: process.env.PI_JOB_DIR,",
+			"}));",
+			'fs.writeFileSync(process.env.PI_JOB_DIR + "/name", "child-renamed\\n");',
+			"setTimeout(() => {}, 5000);",
+		].join("\n"),
+	);
+	const job = await start(`${JSON.stringify(process.execPath)} ${JSON.stringify(scriptFile)}`, {
+		name: "pty-init",
+		pty: true,
+	});
+	job.detach();
+	try {
+		await waitFor(() => existsSync(outFile));
+		const probe = JSON.parse(readFileSync(outFile, "utf8"));
+		assert.equal(probe.inTTY, true, "pty job must see real stdin TTY");
+		assert.equal(probe.outTTY, true, "pty job must see real stdout TTY");
+		assert.equal(probe.jobId, job.id);
+		assert.equal(probe.jobDir, job.dir);
+
+		// Child wrote to $PI_JOB_DIR/name -> parent syncs job.name and tmux window name automatically.
+		await waitFor(() => job.name === "child-renamed");
+		assert.equal(tmuxOut(["display-message", "-p", "-t", job.tmuxWindowId, "#{window_name}"]), "child-renamed");
+
+		// SIGTERM stops the PTY job cleanly without flagging lingering runner.
+		job.signal("SIGTERM");
+		const status = await job.done;
+		assert.equal(status.leftRunning, false);
+	} finally {
+		if (job.running) {
+			job.kill();
+			await job.done;
+		}
+	}
+});
+
 test("falls back to a uid-scoped tmpdir when XDG_RUNTIME_DIR is unset", () => {
 	const saved = process.env.XDG_RUNTIME_DIR;
 	delete process.env.XDG_RUNTIME_DIR;

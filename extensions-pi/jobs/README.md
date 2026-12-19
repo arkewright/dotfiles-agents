@@ -38,9 +38,15 @@ which signals the job's process group from pi itself.
 - **Job name == tmux window name**: every job's `name` and its tmux window name are kept strictly
   identical. If `job_start` omits `name`, the job starts immediately with a random 8-char hex name;
   if [utility-model](../utility-model) is installed and configured (not unset), it asynchronously
-  generates a short name (using a direct-instruction system prompt without persona framing) and
-  renames both `job.name` and the tmux window. If `utility-model` is absent or unset, the random
-  name is kept. Names can be updated anytime via `job_rename` or `/jobs rename <id> <name>`.
+  generates a concise title (at most 20 words, using a direct-instruction system prompt without
+  persona framing) and renames both `job.name` and the tmux window. If `utility-model` is absent or
+  unset, the random name is kept. Names can be updated anytime via `job_rename` or
+  `/jobs rename <id> <name>`, and child Pi subagents automatically sync their `agent_rename`
+  updates through `$PI_JOB_DIR/name` so `agent name === job name === tmux window name`.
+- **Interactive PTY mode (`pty: true`)**: pass `pty: true` to `job_start` when launching interactive
+  TUI commands (such as `pi` subagents) that need the tmux pane's native controlling TTY. When
+  [agent-bus](../agent-bus) is loaded, `job_start` automatically propagates `PI_AGENT_BUS` and
+  `PI_AGENT_PARENT` into the child environment.
 - **TUI widget**: displays a highlighted single-line bar below the editor (`● tmux jobs: N running`
   and `tmux attach -t <session>`) whenever jobs exist. Left-clicking copies the attach command to
   the clipboard via Pi's `copyToClipboard()`; the plain command text is also drag-selectable.

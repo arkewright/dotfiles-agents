@@ -239,24 +239,28 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 	);
 	await getJob(unsetNamed.details.id).done;
 
-	// Case B: utility-model installed AND configured -> direct-instruction system prompt (no "You are"), updates job & tmux window.
+	// Case B: utility-model installed AND configured -> direct-instruction system prompt (no "You are"),
+	// caps title to at most 20 words, and updates both job.name and tmux window name.
 	completeCalls = [];
+	const twentyFiveWords = Array.from({ length: 25 }, (_, i) => `w${i + 1}`).join(" ");
+	const expectedTwentyWords = Array.from({ length: 20 }, (_, i) => `w${i + 1}`).join(" ");
 	globalThis.__utilityStub = {
 		getConfig: () => ({ model: "cpa/fast", thinkingLevel: "off" }),
 		resolve: () => ({ model: { provider: "cpa", id: "fast" }, thinkingLevel: "off", source: "utility" }),
 		completeText: async (_ctx, opts) => {
 			completeCalls.push(opts);
-			return { text: '"cargo-tests"\nextra explanation' };
+			return { text: `"${twentyFiveWords}"\nextra explanation` };
 		},
 	};
 	const autoNamed = await call("job_start", "u2", { command: "sleep 0.3; printf ok" });
-	await waitFor(() => getJob(autoNamed.details.id).name === "cargo-tests");
+	await waitFor(() => getJob(autoNamed.details.id).name === expectedTwentyWords);
 	assert.equal(completeCalls.length, 1);
 	assert.doesNotMatch(completeCalls[0].systemPrompt, /you are/i, "system prompt must not use persona framing");
+	assert.match(completeCalls[0].systemPrompt, /20 words/);
 	assert.equal(completeCalls[0].fallbackToMain, false);
 	assert.equal(
 		tmuxOut(["display-message", "-p", "-t", autoNamed.details.tmuxWindowId, "#{window_name}"], tmuxSocket),
-		"cargo-tests",
+		expectedTwentyWords,
 	);
 	await getJob(autoNamed.details.id).done;
 

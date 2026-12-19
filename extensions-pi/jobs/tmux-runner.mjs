@@ -150,39 +150,46 @@ async function main() {
 	}
 	const spec = msg.spec;
 
+	const isPty = spec.pty === true;
 	let outFd;
 	let errFd;
-	try {
-		outFd = openSync(spec.stdoutPath, "w", 0o600);
-		errFd = openSync(spec.stderrPath, "w", 0o600);
-	} catch (error) {
-		if (outFd !== undefined) closeSync(outFd);
-		if (errFd !== undefined) closeSync(errFd);
-		sendJson(socket, {
-			type: "error",
-			message: error instanceof Error ? error.message : String(error),
-			code: error?.code,
-		});
-		socket.end();
-		process.exit(1);
+	if (!isPty) {
+		try {
+			outFd = openSync(spec.stdoutPath, "w", 0o600);
+			errFd = openSync(spec.stderrPath, "w", 0o600);
+		} catch (error) {
+			if (outFd !== undefined) closeSync(outFd);
+			if (errFd !== undefined) closeSync(errFd);
+			sendJson(socket, {
+				type: "error",
+				message: error instanceof Error ? error.message : String(error),
+				code: error?.code,
+			});
+			socket.end();
+			process.exit(1);
+		}
 	}
 
 	const headerTitle = spec.name ? `[pi-job ${spec.id} "${spec.name}"]` : `[pi-job ${spec.id}]`;
-	try {
-		process.stdout.write(`${headerTitle} $ ${spec.command}\n`);
-	} catch {
-		// Ignore TTY write errors.
+	if (!isPty) {
+		try {
+			process.stdout.write(`${headerTitle} $ ${spec.command}\n`);
+		} catch {
+			// Ignore TTY write errors.
+		}
 	}
 
-	const commandFromStdin = spec.shell.commandTransport === "stdin";
+	const commandFromStdin = !isPty && spec.shell.commandTransport === "stdin";
 	const commandFromEnv = spec.shell.commandTransport === "env";
 	const args = commandFromStdin || commandFromEnv ? spec.shell.args : [...spec.shell.args, spec.command];
 	const childEnv = commandFromEnv ? { ...spec.env, PI_BASH_COMMAND: spec.command } : spec.env;
+	// In PTY mode the child shares the tmux pane's controlling TTY and process group (runner is the
+	// pane's session/group leader), so interactive TUI apps like `pi` receive a real TTY and SIGWINCH.
 	const child = spawn(spec.shell.shell, args, {
 		cwd: spec.cwd,
 		env: childEnv,
-		detached: true,
-		stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
+		detached: !isPty,
+		stdio: isPty ? "inherit" : [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
 	});
 
 	if (commandFromStdin) {
@@ -190,39 +197,47 @@ async function main() {
 		child.stdin?.end(spec.command);
 	}
 
-	const mirrorOut = createTtyMirror(process.stdout, spec.stdoutPath);
-	const mirrorErr = createTtyMirror(process.stderr, spec.stderrPath);
-	let fdsClosed = false;
+	const mirrorOut = isPty ? undefined : createTtyMirror(process.stdout, spec.stdoutPath);
+	const mirrorErr = isPty ? undefined : createTtyMirror(process.stderr, spec.stderrPath);
+	let fdsClosed = isPty;
 	const closeFds = () => {
 		if (fdsClosed) return;
 		fdsClosed = true;
 		try {
-			closeSync(outFd);
+			if (outFd !== undefined) closeSync(outFd);
 		} catch {}
 		try {
-			closeSync(errFd);
+			if (errFd !== undefined) closeSync(errFd);
 		} catch {}
 	};
 
-	child.stdout?.on("data", (chunk) => {
-		if (!fdsClosed) {
-			try {
-				writeAllSync(outFd, chunk);
-			} catch {}
-		}
-		mirrorOut(chunk);
-	});
-	child.stderr?.on("data", (chunk) => {
-		if (!fdsClosed) {
-			try {
-				writeAllSync(errFd, chunk);
-			} catch {}
-		}
-		mirrorErr(chunk);
-	});
+	if (!isPty) {
+		child.stdout?.on("data", (chunk) => {
+			if (!fdsClosed && outFd !== undefined) {
+				try {
+					writeAllSync(outFd, chunk);
+				} catch {}
+			}
+			mirrorOut?.(chunk);
+		});
+		child.stderr?.on("data", (chunk) => {
+			if (!fdsClosed && errFd !== undefined) {
+				try {
+					writeAllSync(errFd, chunk);
+				} catch {}
+			}
+			mirrorErr?.(chunk);
+		});
+	}
 
 	let spawnedPid;
 	const forwardSignal = (sig) => {
+		if (isPty) {
+			// In PTY mode the runner shares the pane's process group with the child, so the kernel
+			// delivers process-group signals directly to the child. Keep the runner alive until the
+			// child exits so the exit status is reported cleanly over the control socket.
+			return;
+		}
 		if (spawnedPid !== undefined) {
 			killGroup(spawnedPid, sig);
 		}
@@ -243,8 +258,8 @@ async function main() {
 	});
 
 	child.once("spawn", () => {
-		spawnedPid = child.pid;
-		sendJson(socket, { type: "spawn", pid: child.pid, runnerPid: process.pid });
+		spawnedPid = isPty ? process.pid : child.pid;
+		sendJson(socket, { type: "spawn", pid: spawnedPid, childPid: child.pid, runnerPid: process.pid });
 	});
 
 	let exitInfo;
@@ -257,10 +272,12 @@ async function main() {
 		child.stdout?.destroy();
 		child.stderr?.destroy();
 		closeFds();
-		const statusText = exitInfo.code !== null ? `exit ${exitInfo.code}` : `killed by ${exitInfo.signal}`;
-		try {
-			process.stdout.write(`\n--- ${headerTitle} ${statusText} ---\n`);
-		} catch {}
+		if (!isPty) {
+			const statusText = exitInfo.code !== null ? `exit ${exitInfo.code}` : `killed by ${exitInfo.signal}`;
+			try {
+				process.stdout.write(`\n--- ${headerTitle} ${statusText} ---\n`);
+			} catch {}
+		}
 		sendJson(socket, { type: "exit", code: exitInfo.code, signal: exitInfo.signal });
 		const code = exitCodeOf(exitInfo.code, exitInfo.signal);
 		socket.end(() => process.exit(code));
@@ -268,10 +285,14 @@ async function main() {
 	};
 
 	child.once("exit", (code, signal) => {
-		if (spec.reapGroup && spawnedPid !== undefined) {
+		if (!isPty && spec.reapGroup && spawnedPid !== undefined) {
 			killGroup(spawnedPid, "SIGKILL");
 		}
 		exitInfo = { code, signal };
+		if (isPty) {
+			finish();
+			return;
+		}
 		// Wait briefly for buffered stdout/stderr pipes to flush ("close"), without letting a
 		// detached grandchild holding stdio open hang exit reporting.
 		graceTimer = setTimeout(finish, CLOSE_GRACE_MS);

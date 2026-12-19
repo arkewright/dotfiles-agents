@@ -76,6 +76,7 @@ export function createJobToolRenderers(
 			if (action === "start") {
 				const name = textArg(input.name);
 				if (name) title += ` ${JSON.stringify(name)}`;
+				if ((input as { pty?: unknown }).pty === true) metadata.push("pty");
 				if (typeof input.timeout === "number") metadata.push(`timeout ${input.timeout}s`);
 			} else if (action === "rename") {
 				const id = textArg(input.id);
