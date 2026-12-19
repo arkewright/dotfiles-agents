@@ -36,6 +36,7 @@ Locally customized files (update as local edits are added or removed):
 Local-only components (not from upstream; leave untouched during sync):
 - `AGENTS/SYSTEM.md`: custom Pi system prompt (with `<docs>` extracted into `skills-pi/pi-docs`).
 - `skills-pi/pi-docs/`: Pi-only skill for locating and reading local Pi harness documentation and examples.
+- `extensions-pi/utility-model/`: Pi extension configuring a helper model and thinking level (`~/.pi/agent/utility-model.json`) discovered by other extensions over `pi.events` (`pi.utility-model:get`).
 - `install.sh`: custom installer (default `~/.agents/skills`, optional Pi `skills-pi/*` + `extensions-pi/*` + `AGENTS/*`, direct overwrite with warning and no backups); never overwrite with upstream `install.sh`.
 
 ## Scope Changes & Keeping AGENTS.md Updated
