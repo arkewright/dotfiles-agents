@@ -29,9 +29,13 @@ Locally customized files (update as local edits are added or removed):
   - Changed the first rule under `## Communication` to default to minimalist replies unless the user includes `fu` in the request.
   - Appended `## Behavior Contract` (`ro`/`rw`/`yolo` automation levels, documentation/command/plaintext-password rules, and Markdown link formatting rule).
 - `extensions-pi/jobs/`:
-  - `tmux-runner.mjs` + `jobs.ts`: run every background job in a tmux window (reusing the active tmux session when Pi already runs in tmux, or one shared per-Pi session otherwise), keep `job.name` strictly synced with tmux window name, add `job.rename()`, and chain large finite timeouts to avoid 32-bit `setTimeout` overflow.
-  - `index.ts` + `renderers.ts`: add `job_rename` tool, `/jobs copy` and `/jobs rename`, `belowEditor` TUI widget highlighting live tmux job counts and click-to-copy `tmux attach` command, and async job naming via `utility-model` (using a direct-instruction system prompt without persona framing; keeps random hex string when `utility-model` is absent or unset).
-  - `justfile`, `README.md`, `tests/*`: isolated `-L` tmux testing, TUI widget and `utility-model` integration coverage.
+  - `tmux-runner.mjs` + `jobs.ts`: run every background job in a tmux window (reusing the active tmux session when Pi already runs in tmux, or one shared per-Pi session otherwise), support `pty: true` native tmux PTY mode, propagate `PI_JOB_ID`/`PI_JOB_DIR` and watch `<dir>/name` to keep `job.name` strictly synced with tmux window name, add `job.rename()`, and chain large finite timeouts to avoid 32-bit `setTimeout` overflow.
+  - `index.ts` + `renderers.ts`: add `pty` option to `job_start`, add `job_rename` tool, `/jobs copy` and `/jobs rename`, `belowEditor` TUI widget highlighting live tmux job counts and click-to-copy `tmux attach` command, `agent-bus` env propagation and `pi.agent-bus:renamed` sync, and async job naming via `utility-model` (max 20 words, direct-instruction system prompt without persona framing; keeps random hex string when `utility-model` is absent or unset).
+  - `justfile`, `README.md`, `tests/*`: isolated `-L` tmux testing, PTY mode, `$PI_JOB_DIR/name` sync, TUI widget, and `utility-model` integration coverage.
+- `extensions-pi/sandbox/`:
+  - `subagent.ts` + `tests/subagent.test.mjs`: accept `--agent-name` / `--agent-bus` and bounded interactive `pi` subagent launches requiring explicit `--permissions` + `--reviewer deny`.
+- `skills-pi/pi-subagents/`:
+  - `SKILL.md`: unified on interactive `pi` subagents via `job_start(pty: true)` + `agent-bus` (`agent_send`, `agent_rename`, `agent_kill`) with 5-minute scheduled exit when a scheduler extension (`schedule_task`) is loaded.
 - `extensions-pi/subagent-cost/`:
   - `ledger.ts`: walk up to nearest existing ancestor in `sessionPath()` and safely create missing parent session directories in `prepareDirectory()` for Pi 1.10+ lazy session directory creation.
   - `index.ts`: replaced exact `ADAPTER_VERSIONS` check with `isSupportedPiVersion()` allowing legacy `1.0.4`/`1.1.0`/`1.2.0` and all versions `>=1.10.0`.
@@ -41,7 +45,7 @@ Local-only components (not from upstream; leave untouched during sync):
 - `AGENTS/SYSTEM.md`: custom Pi system prompt (with `<docs>` extracted into `skills-pi/pi-docs`).
 - `skills-pi/pi-docs/`: Pi-only skill for locating and reading local Pi harness documentation and examples.
 - `extensions-pi/utility-model/`: Pi extension configuring a helper model and thinking level (`~/.pi/agent/utility-model.json`) discovered by other extensions over `pi.events` (`pi.utility-model:get`).
-- `extensions-pi/agent-bus/`: Pi extension providing zero-daemon cross-agent messaging (`agent_list`, `agent_send`, `agent_kill`, `/agents`) over a shared local maildir bus with compaction/tree-safe queuing.
+- `extensions-pi/agent-bus/`: Pi extension providing zero-daemon cross-agent messaging (`agent_list`, `agent_send`, `agent_rename`, `agent_kill`, `/agents`) over a shared local maildir bus with compaction/tree-safe queuing and `pi.agent-bus:renamed` sync events.
 - `install.sh`: custom installer (default `~/.agents/skills`, optional Pi `skills-pi/*` + `extensions-pi/*` + `AGENTS/*`, direct overwrite with warning and no backups); never overwrite with upstream `install.sh`.
 
 ## Scope Changes & Keeping AGENTS.md Updated
