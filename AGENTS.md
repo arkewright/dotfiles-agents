@@ -1,0 +1,79 @@
+# Project Notes
+
+## Purpose
+
+This repository is a customized personal collection of agent skills, Pi extensions, and global behavior rules derived from [https://github.com/archibate/agent-skills](https://github.com/archibate/agent-skills).
+
+- Upstream Git history and unused components are removed so local customizations can be maintained independently.
+- Adopted upstream components are selectively synced from upstream commit history.
+
+## Upstream Sync Baseline
+
+- Upstream repository: [https://github.com/archibate/agent-skills](https://github.com/archibate/agent-skills)
+- Branch: `master`
+- `synced_commit`: `4b4b593a79b163be2e27fbc8bc489383dacaa0f8` (2026-12-09, `web-fetch: route site-specific escalations to the computer-use private browser instead of chrome-cdp`)
+
+## Path Mapping & Local Customizations
+
+Root `AGENTS.md` documents this repository and is separate from the global agent rules file:
+
+| Upstream Path | Local Path | Sync Strategy |
+| --- | --- | --- |
+| `AGENTS.md` | `AGENTS/AGENTS.md` | Merge by diff; preserve local customizations |
+| `skills/*`, `skills-pi/*`, `extensions-pi/*` | Same | Sync existing local items; merge by diff if customized; skip dropped items |
+| `LICENSE` | `LICENSE` | Sync directly |
+| — | `AGENTS.md` (this file) | Repository maintenance guide; never overwrite from upstream |
+
+Locally customized files (update as local edits are added or removed):
+- `AGENTS/AGENTS.md`:
+  - Changed the first rule under `## Communication` to default to minimalist replies unless the user includes `fu` in the request.
+  - Appended `## Behavior Contract` (`ro`/`rw`/`yolo` automation levels, documentation/command/plaintext-password rules, and Markdown link formatting rule).
+
+Local-only components (not from upstream; leave untouched during sync):
+- `AGENTS/SYSTEM.md`: custom Pi system prompt (with `<docs>` extracted into `skills-pi/pi-docs`).
+- `skills-pi/pi-docs/`: Pi-only skill for locating and reading local Pi harness documentation and examples.
+
+## Scope Changes & Keeping AGENTS.md Updated
+
+Adopted and dropped components are not fixed: currently dropped items may be re-adopted later, and currently retained items may be removed later. Update this file whenever repository scope or customizations change:
+
+- **Removing a retained upstream component**: add its path to `Dropped Upstream Components` (and remove any entry under `Locally customized files`) so future syncs skip it.
+- **Re-adopting a dropped upstream component**: restore it from upstream at `synced_commit` (or sync the repository to upstream `HEAD` together so `synced_commit` stays a single baseline), remove it from `Dropped Upstream Components`, and update `Path Mapping` if a new top-level directory is introduced.
+- **Customizing an adopted component or adding a local-only component**: record it under `Path Mapping & Local Customizations` so future syncs merge or leave it untouched instead of overwriting.
+
+## Sync Procedure
+
+When syncing updates from upstream:
+
+1. List upstream commits since `synced_commit`:
+   ```bash
+   gh api repos/archibate/agent-skills/compare/<synced_commit>...master \
+     --jq '.commits[] | "\(.sha[0:10]) \(.commit.committer.date) \(.commit.message | split("\n")[0])"'
+   ```
+   To inspect full diffs, sync files, or handle a large commit range, clone upstream into a temporary directory and run:
+   ```bash
+   git log <synced_commit>..HEAD --stat
+   git diff <synced_commit>..HEAD -- <path>
+   ```
+2. Handle each changed path by category:
+   - **Dropped paths** (listed below): skip.
+   - **Adopted, uncustomized paths**: apply the upstream changes directly.
+   - **Adopted, locally customized paths** (including upstream `AGENTS.md` → `AGENTS/AGENTS.md` and any future customized skills or extensions): review the upstream diff and merge manually while preserving local customizations; do not overwrite the whole file.
+   - **Newly added upstream skills or extensions** (absent locally and not in the dropped list): summarize them for the user to decide whether to adopt or add to the dropped list.
+3. Update `synced_commit` and its date under "Upstream Sync Baseline", and keep `Path Mapping & Local Customizations` and `Dropped Upstream Components` in sync with any scope changes.
+
+## Dropped Upstream Components
+
+Currently excluded paths when syncing from upstream (remove an entry if re-adopted; add entries when dropping retained components):
+
+- Repository metadata & CI: `.git/`, `.gitignore`, `.gitattributes`, `.github/` (previously `workflows/installer.yml`)
+- Upstream docs & installer: `README.md`, `install.sh`, `installer/`
+- Upstream examples, tests, & tools: `examples/` (`examples/config/`), `tests/`, `tools/` (`tools/codex-quota`)
+- Codex-specific skills: `skills-codex/` (`monitor-wakeup`)
+- Pi extensions under `extensions-pi/`:
+  - `advisor` (tool-free advisor model review)
+  - `end-key` (fullscreen `End` key remapping)
+  - `koozhan` (Koozhan provider discovery and billing)
+  - `ofox` (Ofox provider discovery)
+  - `plan-mode` (Pi read-only planning mode)
+  - `rmb-cost` (USD-to-RMB cost display)
