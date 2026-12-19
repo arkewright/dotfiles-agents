@@ -1,0 +1,548 @@
+/**
+ * agent-bus extension: zero-daemon cross-agent messaging over a shared local maildir bus.
+ *
+ * - Default bus is `"default"` (shared across Pi instances for the same user; override with
+ *   `--agent-bus`, `PI_AGENT_BUS`, or `/agents bus <name>`).
+ * - Default agent name is the `~`-formatted cwd path (keeping `/` as `/`), with `#2`, `#3`, ...
+ *   suffixes on collision. Names are claimed atomically via `O_CREAT|O_EXCL`.
+ * - Compaction- and tree-safe: inbox draining pauses on `session_before_compact` /
+ *   `session_before_tree` and flushes once `session_compact` / `session_compact_failed` /
+ *   `session_tree` completes, avoiding concurrent `_startRun()` races during compaction.
+ * - Three tools: `agent_list`, `agent_send`, and `agent_kill` (graceful self-shutdown).
+ * - Zero tmux coupling and zero footer status footprint.
+ */
+
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { AutocompleteItem } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import {
+	AGENT_BUS_ENV,
+	AGENT_BUS_FLAG,
+	AGENT_NAME_ENV,
+	AGENT_NAME_FLAG,
+	AGENT_PARENT_ENV,
+	AgentBusClient,
+	busRootDir,
+	DEFAULT_BUS_NAME,
+	isValidAgentName,
+	isValidBusName,
+	type MailMessage,
+	type PeerRecord,
+	type SendMailResult,
+} from "./bus.ts";
+import { createAgentMailMessageRenderer, createAgentToolRenderers } from "./renderers.ts";
+
+/** Synchronous discovery channel on `pi.events` for optional cross-extension inspection. */
+export const AGENT_BUS_CHANNEL = "pi.agent-bus:get";
+
+export interface AgentBusProvider {
+	getBus(): string;
+	getName(): string;
+	listPeers(): PeerRecord[];
+	send(to: string, message: string): SendMailResult;
+}
+
+export type AgentBusProviderReply = (provider: AgentBusProvider) => void;
+
+interface GlobalBusState {
+	client: AgentBusClient | undefined;
+	deliver: (mail: MailMessage) => void;
+	exitHookInstalled: boolean;
+}
+
+const COMPACT_RESUME_DELAY_MS = 50;
+
+function getGlobalState(): GlobalBusState {
+	const holder = globalThis as { __piAgentBus?: GlobalBusState };
+	if (!holder.__piAgentBus) {
+		holder.__piAgentBus = {
+			client: undefined,
+			deliver: () => {},
+			exitHookInstalled: false,
+		};
+	}
+	if (!holder.__piAgentBus.exitHookInstalled) {
+		holder.__piAgentBus.exitHookInstalled = true;
+		process.once("exit", () => {
+			holder.__piAgentBus?.client?.close();
+		});
+	}
+	return holder.__piAgentBus;
+}
+
+export function formatIncomingMail(mail: MailMessage): string {
+	const suffix = mail.broadcast ? " (broadcast)" : "";
+	return `[agent-mail from ${mail.from} → ${mail.to}${suffix}]\n${mail.message}`;
+}
+
+function modelLabel(ctx: ExtensionContext): string | undefined {
+	return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+}
+
+function notify(ctx: ExtensionContext, text: string, level: "info" | "warning" | "error" = "info"): void {
+	if (ctx.hasUI) ctx.ui.notify(text, level);
+	else if (level === "info") console.log(text);
+	else console.error(text);
+}
+
+function formatPeerList(bus: string, selfName: string, peers: readonly PeerRecord[]): string {
+	const header = `Bus: ${bus} · You: ${selfName} (${peers.length} online)`;
+	if (peers.length === 0) return header;
+	const lines = peers.map((peer) => {
+		const tags: string[] = [peer.status];
+		if (peer.name === selfName) tags.push("self");
+		if (peer.model) tags.push(peer.model);
+		if (peer.sessionName) tags.push(JSON.stringify(peer.sessionName));
+		const dirNote = peer.displayCwd !== peer.name ? ` · ${peer.displayCwd}` : "";
+		return `- ${peer.name} [${tags.join(", ")}]${dirNote}`;
+	});
+	return `${header}\n${lines.join("\n")}`;
+}
+
+function busGuideline(client: AgentBusClient): string {
+	const parent = client.record.parent;
+	const parentPart = parent ? ` (parent: ${JSON.stringify(parent)})` : "";
+	return (
+		`Agent bus ${JSON.stringify(client.bus)}: your agent name is ${JSON.stringify(client.name)}${parentPart}. ` +
+		"Use agent_list to see online Pi peers, agent_send to exchange messages with peers, and agent_kill " +
+		"to gracefully shut down yourself once your assigned task is complete and exiting is intended. " +
+		"Do not send pure acknowledgment replies to avoid message loops."
+	);
+}
+
+function readFlagString(pi: ExtensionAPI, flagName: string, envName: string): string | undefined {
+	const flag = pi.getFlag(flagName);
+	if (typeof flag === "string" && flag.trim().length > 0) return flag.trim();
+	const env = process.env[envName];
+	if (typeof env === "string" && env.trim().length > 0) return env.trim();
+	return undefined;
+}
+
+export default function agentBusExtension(pi: ExtensionAPI): void {
+	pi.registerFlag(AGENT_BUS_FLAG, {
+		description: `Agent bus room name (default "${DEFAULT_BUS_NAME}", env ${AGENT_BUS_ENV})`,
+		type: "string",
+	});
+	pi.registerFlag(AGENT_NAME_FLAG, {
+		description: `Preferred agent name on the bus (default ~ cwd path, env ${AGENT_NAME_ENV})`,
+		type: "string",
+	});
+
+	const globalState = getGlobalState();
+	let activeCtx: ExtensionContext | undefined;
+	let running = false;
+	let compacting = false;
+
+	globalState.deliver = (mail: MailMessage) => {
+		pi.sendMessage(
+			{
+				customType: "agent-mail",
+				content: formatIncomingMail(mail),
+				display: true,
+				details: mail,
+			},
+			{ triggerTurn: true, deliverAs: "steer" },
+		);
+	};
+
+	pi.registerMessageRenderer("agent-mail", createAgentMailMessageRenderer());
+
+	function ensureClient(ctx: ExtensionContext): AgentBusClient {
+		const root = busRootDir();
+		let client = globalState.client;
+		if (client && !client.closed && client.rootDir === root) {
+			client.onMail = (mail) => globalState.deliver(mail);
+			client.updateMeta({
+				cwd: ctx.cwd,
+				sessionId: ctx.sessionManager.getSessionId(),
+				sessionName: ctx.sessionManager.getSessionName() ?? undefined,
+				model: modelLabel(ctx),
+				status: compacting ? "compacting" : running ? "busy" : "idle",
+			});
+			return client;
+		}
+		if (client && !client.closed) {
+			client.close();
+		}
+
+		const requestedBus = readFlagString(pi, AGENT_BUS_FLAG, AGENT_BUS_ENV);
+		const bus = requestedBus && isValidBusName(requestedBus) ? requestedBus : DEFAULT_BUS_NAME;
+		if (requestedBus && !isValidBusName(requestedBus)) {
+			notify(
+				ctx,
+				`agent-bus: invalid bus name ${JSON.stringify(requestedBus)}; using "${DEFAULT_BUS_NAME}".`,
+				"warning",
+			);
+		}
+
+		const requestedName = readFlagString(pi, AGENT_NAME_FLAG, AGENT_NAME_ENV);
+		const validRequestedName = requestedName && isValidAgentName(requestedName) ? requestedName : undefined;
+		if (requestedName && !validRequestedName) {
+			notify(
+				ctx,
+				`agent-bus: invalid agent name ${JSON.stringify(requestedName)}; falling back to cwd path.`,
+				"warning",
+			);
+		}
+
+		const parent = process.env[AGENT_PARENT_ENV]?.trim() || undefined;
+		client = new AgentBusClient({
+			rootDir: root,
+			bus,
+			requestedName: validRequestedName,
+			allowSuffix: true,
+			cwd: ctx.cwd,
+			parent,
+			sessionId: ctx.sessionManager.getSessionId(),
+			sessionName: ctx.sessionManager.getSessionName() ?? undefined,
+			model: modelLabel(ctx),
+			onMail: (mail) => globalState.deliver(mail),
+		});
+		globalState.client = client;
+		return client;
+	}
+
+	function requireClient(ctx?: ExtensionContext): AgentBusClient {
+		const targetCtx = ctx ?? activeCtx;
+		if (targetCtx) return ensureClient(targetCtx);
+		if (globalState.client && !globalState.client.closed) return globalState.client;
+		throw new Error("Agent bus is not active.");
+	}
+
+	const provider: AgentBusProvider = {
+		getBus: () => requireClient().bus,
+		getName: () => requireClient().name,
+		listPeers: () => requireClient().listPeers(),
+		send: (to, message) => requireClient().send(to, message),
+	};
+
+	pi.events.on(AGENT_BUS_CHANNEL, (reply) => {
+		if (typeof reply === "function") (reply as AgentBusProviderReply)(provider);
+	});
+
+	pi.on("session_start", (_event, ctx) => {
+		activeCtx = ctx;
+		running = false;
+		compacting = false;
+		const client = ensureClient(ctx);
+		// Resume any hold left from a previous /reload, /new, /resume, or /fork.
+		client.resume("reloading", 0);
+		client.resume("compacting", 0);
+		client.resume("tree", 0);
+		client.drain();
+	});
+
+	pi.on("before_agent_start", (event, ctx) => {
+		activeCtx = ctx;
+		const client = ensureClient(ctx);
+		const text = busGuideline(client);
+		const guidelines = event.systemPromptOptions.promptGuidelines;
+		if (!guidelines.includes(text)) guidelines.push(text);
+	});
+
+	pi.on("agent_start", (_event, ctx) => {
+		activeCtx = ctx;
+		running = true;
+		if (!compacting) ensureClient(ctx).updateMeta({ status: "busy" });
+	});
+
+	pi.on("agent_settled", (_event, ctx) => {
+		activeCtx = ctx;
+		running = false;
+		const client = globalState.client;
+		if (client && !client.closed && !compacting) {
+			client.updateMeta({ status: "idle" });
+		}
+	});
+
+	pi.on("model_select", (_event, ctx) => {
+		activeCtx = ctx;
+		const client = globalState.client;
+		if (client && !client.closed) client.updateMeta({ model: modelLabel(ctx) });
+	});
+
+	pi.on("session_info_changed", (_event, ctx) => {
+		activeCtx = ctx;
+		const client = globalState.client;
+		if (client && !client.closed) {
+			client.updateMeta({ sessionName: ctx.sessionManager.getSessionName() ?? undefined });
+		}
+	});
+
+	// Hold inbox delivery while compaction runs so sendCustomMessage never starts a concurrent
+	// run against an active compaction. Flush shortly after compaction finishes (50ms avoids racing
+	// with overflow auto-retry starting a new turn).
+	pi.on("session_before_compact", (_event, ctx) => {
+		activeCtx = ctx;
+		compacting = true;
+		const client = ensureClient(ctx);
+		client.pause("compacting");
+		client.updateMeta({ status: "compacting" });
+	});
+
+	const finishCompaction = (ctx: ExtensionContext) => {
+		activeCtx = ctx;
+		compacting = false;
+		const client = globalState.client;
+		if (!client || client.closed) return;
+		client.updateMeta({ status: running ? "busy" : "idle" });
+		client.resume("compacting", COMPACT_RESUME_DELAY_MS);
+	};
+
+	pi.on("session_compact", (_event, ctx) => finishCompaction(ctx));
+	pi.on("session_compact_failed", (_event, ctx) => finishCompaction(ctx));
+
+	pi.on("session_before_tree", (_event, ctx) => {
+		activeCtx = ctx;
+		ensureClient(ctx).pause("tree");
+	});
+
+	pi.on("session_tree", (_event, ctx) => {
+		activeCtx = ctx;
+		const client = globalState.client;
+		if (client && !client.closed) client.resume("tree", 0);
+	});
+
+	pi.on("session_shutdown", (event) => {
+		activeCtx = undefined;
+		const client = globalState.client;
+		if (!client || client.closed) return;
+		if (event.reason === "quit") {
+			client.pause("shutting-down");
+			client.close();
+			globalState.client = undefined;
+		} else {
+			// Keep the claimed agent name across /reload, /new, /resume, and /fork while holding mail.
+			client.pause("reloading");
+		}
+	});
+
+	pi.registerTool({
+		name: "agent_list",
+		label: "agent_list",
+		description:
+			"List all live Pi agents currently registered on the shared agent bus, including your own " +
+			"agent name, each peer's status (idle, busy, or compacting), working directory, and model.",
+		parameters: Type.Object({}),
+		...createAgentToolRenderers("list"),
+		async execute(_toolCallId, _params, _signal, _onUpdate, ctx: ExtensionToolContext) {
+			activeCtx = ctx;
+			const client = ensureClient(ctx);
+			const peers = client.listPeers();
+			const others = peers.filter((p) => p.name !== client.name).length;
+			const summary = `${peers.length} online (${others} peer${others === 1 ? "" : "s"}) · bus ${client.bus}`;
+			return {
+				content: [{ type: "text", text: formatPeerList(client.bus, client.name, peers) }],
+				details: { bus: client.bus, name: client.name, summary },
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "agent_send",
+		label: "agent_send",
+		description:
+			'Send a message to another online Pi agent on the same bus (or "*" to broadcast to all ' +
+			"other online peers). Delivered asynchronously into the recipient's turn; if a recipient is " +
+			"compacting, the message queues safely until compaction finishes. Avoid sending pure " +
+			"acknowledgment replies.",
+		parameters: Type.Object({
+			to: Type.String({ description: 'Exact recipient agent name from agent_list, or "*" to broadcast.' }),
+			message: Type.String({ description: "Message text to deliver to the recipient." }),
+		}),
+		...createAgentToolRenderers("send"),
+		async execute(_toolCallId, params: { to: string; message: string }, _signal, _onUpdate, ctx: ExtensionToolContext) {
+			activeCtx = ctx;
+			const client = ensureClient(ctx);
+			const result = client.send(params.to, params.message);
+			if (result.delivered.length === 0) {
+				const text = `No other agents are online on bus ${JSON.stringify(client.bus)}; broadcast not sent.`;
+				return {
+					content: [{ type: "text", text }],
+					details: { bus: client.bus, name: client.name, to: params.to, delivered: [], compacting: [], summary: "no peers online" },
+				};
+			}
+			const targetText = params.to.trim() === "*"
+				? `${result.delivered.length} peer(s): ${result.delivered.join(", ")}`
+				: result.delivered[0]!;
+			const compactNote = result.compacting.length > 0
+				? ` (currently compacting — queued in inbox until compaction finishes: ${result.compacting.join(", ")})`
+				: "";
+			const text = `Sent message to ${targetText}${compactNote}.`;
+			const summary = result.compacting.length > 0
+				? `queued for ${targetText} (compacting)`
+				: `sent to ${targetText}`;
+			return {
+				content: [{ type: "text", text }],
+				details: {
+					bus: client.bus,
+					name: client.name,
+					to: params.to,
+					delivered: result.delivered,
+					compacting: result.compacting,
+					summary,
+				},
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "agent_kill",
+		label: "agent_kill",
+		description:
+			"Gracefully terminate THIS Pi agent process itself. Unregisters from the agent bus, stops " +
+			"accepting incoming messages, and requests Pi shutdown. Call only when your assigned work is " +
+			"complete and exiting yourself is intended.",
+		parameters: Type.Object({
+			reason: Type.Optional(Type.String({ description: "Short reason for shutting down (optional)." })),
+		}),
+		...createAgentToolRenderers("kill"),
+		async execute(_toolCallId, params: { reason?: string }, _signal, _onUpdate, ctx: ExtensionToolContext) {
+			activeCtx = ctx;
+			const client = ensureClient(ctx);
+			const myName = client.name;
+			const myBus = client.bus;
+			const reason = params.reason?.trim() || undefined;
+
+			// Immediately unregister so peers stop routing mail to this exiting agent.
+			client.pause("shutting-down");
+			client.close();
+			if (globalState.client === client) globalState.client = undefined;
+
+			ctx.shutdown();
+			// In interactive/RPC modes, abort after returning the tool result so Pi skips an
+			// unnecessary post-tool LLM call and exits immediately on agent_settled. In print/json
+			// mode, let the turn finish naturally so exit code stays 0.
+			if (ctx.mode === "tui" || ctx.mode === "rpc") {
+				setTimeout(() => {
+					try {
+						ctx.abort();
+					} catch {
+						// Runtime may already be shutting down.
+					}
+				}, 0).unref();
+			}
+
+			const reasonSuffix = reason ? ` (${reason})` : "";
+			const text = `Shutting down agent ${JSON.stringify(myName)} on bus ${JSON.stringify(myBus)}${reasonSuffix}. Do not call any more tools.`;
+			return {
+				content: [{ type: "text", text }],
+				details: {
+					bus: myBus,
+					name: myName,
+					reason,
+					summary: reason ? `shutting down (${reason})` : "shutting down",
+				},
+			};
+		},
+	});
+
+	pi.registerCommand("agents", {
+		description: "List online Pi agents, rename self, switch bus room, or send a message",
+		getArgumentCompletions(prefix: string): AutocompleteItem[] | null {
+			const trimmedStart = prefix.trimStart();
+			const endsWithSpace = /\s$/.test(prefix);
+			const tokens = trimmedStart ? trimmedStart.split(/\s+/) : [];
+			const subcommands: AutocompleteItem[] = [
+				{ value: "list", label: "list", description: "List online agents on the current bus" },
+				{ value: "name", label: "name", description: "Rename this agent on the current bus" },
+				{ value: "bus", label: "bus", description: "Switch to another bus room" },
+				{ value: "send", label: "send", description: "Send a message to an online peer" },
+			];
+
+			if (tokens.length === 0 || (tokens.length === 1 && !endsWithSpace)) {
+				const q = (tokens[0] ?? "").toLowerCase();
+				const matched = subcommands.filter((item) => item.value.startsWith(q));
+				return matched.length > 0 ? matched : null;
+			}
+			if (tokens[0] === "send" && ((tokens.length === 1 && endsWithSpace) || (tokens.length === 2 && !endsWithSpace))) {
+				const client = globalState.client;
+				if (!client || client.closed) return null;
+				const q = endsWithSpace ? "" : (tokens[1] ?? "").toLowerCase();
+				const peers = client
+					.listPeers()
+					.filter((peer) => peer.name !== client.name)
+					.map((peer) => ({
+						value: `send ${peer.name}`,
+						label: peer.name,
+						description: peer.status,
+					}));
+				const all: AutocompleteItem[] = [
+					...peers,
+					{ value: "send *", label: "*", description: "Broadcast to all peers" },
+				];
+				const matched = all.filter((item) => item.label.toLowerCase().includes(q));
+				return matched.length > 0 ? matched : null;
+			}
+			return null;
+		},
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const client = ensureClient(ctx);
+			const trimmed = args.trim();
+			if (!trimmed || trimmed === "list") {
+				notify(ctx, formatPeerList(client.bus, client.name, client.listPeers()), "info");
+				return;
+			}
+			const firstSpace = trimmed.search(/\s/);
+			const sub = firstSpace < 0 ? trimmed : trimmed.slice(0, firstSpace);
+			const rest = firstSpace < 0 ? "" : trimmed.slice(firstSpace).trim();
+
+			if (sub === "name") {
+				if (!rest) {
+					notify(ctx, `Current agent name: ${client.name} (usage: /agents name <newName>)`, "info");
+					return;
+				}
+				try {
+					const renamed = client.rename(rest);
+					notify(ctx, `Agent renamed to ${renamed} (bus: ${client.bus}).`, "info");
+				} catch (error) {
+					notify(ctx, error instanceof Error ? error.message : String(error), "error");
+				}
+				return;
+			}
+
+			if (sub === "bus") {
+				if (!rest) {
+					notify(ctx, `Current bus: ${client.bus} (usage: /agents bus <busName>)`, "info");
+					return;
+				}
+				try {
+					const moved = client.switchBus(rest);
+					notify(ctx, `Switched to bus ${moved.bus} as ${moved.name}.`, "info");
+				} catch (error) {
+					notify(ctx, error instanceof Error ? error.message : String(error), "error");
+				}
+				return;
+			}
+
+			if (sub === "send") {
+				const split = rest.search(/\s/);
+				if (split < 0) {
+					notify(ctx, "Usage: /agents send <peer|*> <message>", "error");
+					return;
+				}
+				const to = rest.slice(0, split);
+				const message = rest.slice(split).trim();
+				if (!message) {
+					notify(ctx, "Usage: /agents send <peer|*> <message>", "error");
+					return;
+				}
+				try {
+					const result = client.send(to, message);
+					if (result.delivered.length === 0) {
+						notify(ctx, `No other agents online on bus ${client.bus}.`, "warning");
+					} else {
+						const compactNote = result.compacting.length > 0 ? ` (compacting, queued: ${result.compacting.join(", ")})` : "";
+						notify(ctx, `Sent to ${result.delivered.join(", ")}${compactNote}.`, "info");
+					}
+				} catch (error) {
+					notify(ctx, error instanceof Error ? error.message : String(error), "error");
+				}
+				return;
+			}
+
+			notify(ctx, "Usage: /agents [list | name <newName> | bus <busName> | send <peer|*> <message>]", "error");
+		},
+	});
+}
