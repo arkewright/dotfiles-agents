@@ -2,9 +2,12 @@
  * Recognize a job_start command that is exactly one bounded pi subagent launch:
  *
  *     [cd DIR &&] pi -p [flags] --permissions VALUE [prompt...]
+ *     [cd DIR &&] pi [flags] --permissions VALUE --reviewer deny [prompt...]
  *
  * Such a child runs unsandboxed, since pi needs its API network and session files, but its own
  * tool calls are bounded by VALUE with the deny reviewer. Its access is therefore VALUE.
+ * Interactive launches (without `-p`) must pass `--reviewer deny` explicitly because TUI mode
+ * otherwise defaults to the manual reviewer.
  *
  * Fails closed: anything else returns undefined and gets an ordinary review. That includes other
  * shell syntax (pipes, chains, redirections, substitutions, globs, assignments), unknown pi flags
@@ -102,7 +105,7 @@ const BUILTIN_VALUE_FLAGS = new Set([
 	"-t",
 	"--mode",
 ]);
-const EXTENSION_VALUE_FLAGS = new Set(["--permissions", "--reviewer"]);
+const EXTENSION_VALUE_FLAGS = new Set(["--permissions", "--reviewer", "--agent-name", "--agent-bus"]);
 const SWITCH_FLAGS = new Set(["-p", "--print", "--no-session"]);
 /** Values pi interprets as access or mode; these must be literal. */
 const LITERAL_FLAGS = new Set(["--permissions", "--reviewer", "--mode", "--tools", "-t"]);
@@ -132,6 +135,7 @@ export function parseSubagentLaunch(command: string, cwd: string, home: string):
 	let print = false;
 	let permissions: string | undefined;
 	let reviewer = "deny";
+	let explicitReviewer = false;
 	for (let i = 1; i < words.length; i++) {
 		const word = words[i];
 		if (!word) return undefined;
@@ -160,9 +164,11 @@ export function parseSubagentLaunch(command: string, cwd: string, home: string):
 		if (flag === "--permissions") {
 			if (permissions !== undefined) return undefined;
 			permissions = value.text;
-		} else if (flag === "--reviewer") reviewer = value.text;
-		else if (flag === "--mode" && value.text !== "text" && value.text !== "json") return undefined;
+		} else if (flag === "--reviewer") {
+			reviewer = value.text;
+			explicitReviewer = true;
+		} else if (flag === "--mode" && value.text !== "text" && value.text !== "json") return undefined;
 	}
-	if (!print || permissions === undefined || reviewer !== "deny") return undefined;
+	if ((!print && !explicitReviewer) || permissions === undefined || reviewer !== "deny") return undefined;
 	return { cwd: childCwd, permissions };
 }

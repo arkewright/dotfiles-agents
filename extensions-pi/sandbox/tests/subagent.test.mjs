@@ -24,6 +24,16 @@ test("bounded launches, including the pi-subagents skill forms", () => {
 	});
 	assert.deepEqual(parse("pi -p --mode json --tools read,grep --permissions read-only @notes.md x").permissions, "read-only");
 	assert.equal(parse("pi -p --permissions read-only 'it'\"'\"'s'").permissions, "read-only", "adjacent quotes join");
+	assert.deepEqual(
+		parse(
+			'pi --session-id "$PI_SESSION_ID.review" --agent-name review --model "$PI_PROVIDER/$PI_MODEL" --thinking "$PI_REASONING_LEVEL" --permissions read-only --reviewer deny "You are a subagent; do not spawn subagents. Task: review"',
+		),
+		{ cwd: "/work", permissions: "read-only" },
+	);
+	assert.deepEqual(
+		parse('pi --agent-bus team --agent-name=audit --permissions \'{"writableLocations":["src"]}\' --reviewer=deny "Audit"'),
+		{ cwd: "/work", permissions: '{"writableLocations":["src"]}' },
+	);
 });
 
 test("anything else is not recognized", () => {
