@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { getKeybindings, KeybindingsManager, setKeybindings, visibleWidth } from "@earendil-works/pi-tui";
 import jobsExtension from "../index.ts";
-import { createJobToolRenderers } from "../renderers.ts";
+import { createJobToolRenderers, createTmuxJobsWidget } from "../renderers.ts";
 
 // Register jobs alone: no sandbox extension, runtime, shell commands, or model calls.
 const tools = new Map();
@@ -145,18 +145,20 @@ test("jobs owns its command renderer without sandbox", () => {
 	assert.equal(textOf(renderCall({ command: "git log" }, plainTheme, context())), "job start\n  $ git log");
 });
 
-test("watch and stop calls share explicit action headers and effective defaults", () => {
+test("watch, stop, and rename calls share explicit action headers and effective defaults", () => {
 	const watch = tools.get("job_watch").renderCall;
 	const stop = tools.get("job_stop").renderCall;
+	const rename = tools.get("job_rename").renderCall;
 	assert.equal(textOf(watch({ id: "132f", pattern: "error", timeout: 120 }, plainTheme, context())), "job watch 132f · /error/i · 120s");
 	assert.equal(textOf(watch({ id: "132f" }, plainTheme, context())), "job watch 132f · 600s");
 	assert.equal(textOf(watch({ id: "132f", timeout: 5000 }, plainTheme, context())), "job watch 132f · 3600s");
 	assert.equal(textOf(watch({ id: "132f", timeout: 0.5, pattern: "" }, plainTheme, context())), "job watch 132f · //i · 1s");
 	assert.equal(textOf(stop({ id: "132f" }, plainTheme, context())), "job stop 132f · SIGTERM");
 	assert.equal(textOf(stop({ id: "132f", signal: "SIGKILL" }, plainTheme, context())), "job stop 132f · SIGKILL");
+	assert.equal(textOf(rename({ id: "132f", name: "build-web" }, plainTheme, context())), 'job rename 132f · → "build-web"');
 	assert.equal(textOf(watch({}, plainTheme, context())), "job watch ... · 600s");
 	assert.equal(textOf(stop({}, plainTheme, context())), "job stop ... · SIGTERM");
-	for (const renderer of [watch, stop]) {
+	for (const renderer of [watch, stop, rename]) {
 		const ctx = context();
 		ctx.lastComponent = renderer({}, plainTheme, ctx);
 		assert.equal(renderer({ id: "132f" }, plainTheme, ctx), ctx.lastComponent);
@@ -192,6 +194,7 @@ test("all action headers wrap without losing names, filters, IDs, or signals", (
 		["job_start", { name: 'build "测试"', command: "uv run build.py\nprintf done", timeout: 60 }, 'job start "build \\"测试\\"" · timeout 60s\n  $ uv run build.py\n  printf done'],
 		["job_watch", { id: "132fdead", pattern: "error|测试完成", timeout: 120 }, "job watch 132fdead · /error|测试完成/i · 120s"],
 		["job_stop", { id: "132fdead", signal: "SIGKILL" }, "job stop 132fdead · SIGKILL"],
+		["job_rename", { id: "132fdead", name: "build-v2" }, 'job rename 132fdead · → "build-v2"'],
 	];
 	const styledTheme = { ...plainTheme, fg: (_color, text) => `\x1b[33m${text}\x1b[39m`, bold: (text) => `\x1b[1m${text}\x1b[22m` };
 	for (const [toolName, args, expected] of fixtures) {
@@ -209,11 +212,13 @@ test("tool results use verified compact outcomes and expand to original details"
 	const options = { expanded: false, isPartial: false };
 	for (const [toolName, details, content, expected] of [
 		["job_start", { id: "132f", pid: 12345, dir: "/private/logs" }, 'Started job 132f (pgid 12345). Dir: /private/logs (stdout, stderr, status inside). You will be notified when it exits.', "started 132f · pgid 12345"],
+		["job_start", { id: "132f", pid: 12345, dir: "/private/logs", tmuxSession: "pi-jobs-abc" }, 'Started job 132f (pgid 12345, tmux pi-jobs-abc:@1). Dir: /private/logs.', "started 132f · tmux pi-jobs-abc · pgid 12345"],
 		["job_watch", { id: "132f" }, 'Watching job 132f. Recent output is replayed, then new matching lines arrive as messages.', "watching"],
 		["job_stop", { id: "132f", summary: "stopped: killed by SIGTERM" }, 'job 132f stopped: killed by SIGTERM', "stopped: killed by SIGTERM"],
 		["job_stop", { id: "132f", summary: "sent SIGTERM; still running after 3s" }, 'Sent SIGTERM to job 132f; it is still running after 3s. Retry with signal "SIGKILL" to force.', "sent SIGTERM; still running after 3s"],
 		["job_stop", { id: "132f", summary: "already finished: exit 0" }, 'job 132f already finished: exit 0', "already finished: exit 0"],
 		["job_stop", { id: "132f", summary: "sent SIGTERM to remaining processes · pgid 12345" }, 'Sent SIGTERM to the processes job 132f left running (process group 12345).', "sent SIGTERM to remaining processes · pgid 12345"],
+		["job_rename", { id: "132f", summary: '"old" → "new"' }, 'Renamed job 132f from "old" to "new".', '"old" → "new"'],
 	]) {
 		const result = { content: [{ type: "text", text: content }], details };
 		const renderer = tools.get(toolName).renderResult;
@@ -225,7 +230,7 @@ test("tool results use verified compact outcomes and expand to original details"
 });
 
 test("errors, pending results, and legacy details never invent a successful outcome", () => {
-	for (const [toolName, pending] of [["job_start", "starting"], ["job_watch", "watching"], ["job_stop", "stopping"]]) {
+	for (const [toolName, pending] of [["job_start", "starting"], ["job_watch", "watching"], ["job_stop", "stopping"], ["job_rename", "renaming"]]) {
 		const renderer = tools.get(toolName).renderResult;
 		const result = { content: [{ type: "text", text: "Failed to run job" }], details: { id: "132f", pid: 1, summary: "stopped" } };
 		assert.equal(textOf(renderer(result, { expanded: false, isPartial: false }, plainTheme, { ...context(), isError: true })), "→ Failed to run job");
@@ -236,7 +241,7 @@ test("errors, pending results, and legacy details never invent a successful outc
 
 test("collapsed result errors stay within five visual lines at narrow widths", () => {
 	const result = { content: [{ type: "text", text: "very long 错误 ".repeat(100) }] };
-	for (const toolName of ["job_start", "job_watch", "job_stop"]) {
+	for (const toolName of ["job_start", "job_watch", "job_stop", "job_rename"]) {
 		const renderer = tools.get(toolName).renderResult;
 		const component = renderer(result, { expanded: false, isPartial: false }, plainTheme, { ...context(), isError: true });
 		for (const width of [20, 80, 120, 20]) {
@@ -271,4 +276,70 @@ test("job commands wrap without clipping at narrow and wide widths", () => {
 			assert.equal(lines.map(stripVTControlCharacters).join("").replace(/\s+/g, ""), `job start · timeout 60s\n  $ ${command}`.replace(/\s+/g, ""));
 		}
 	}
+});
+
+test("tmux jobs TUI widget highlights count, exposes copyable command, and copies on left-click", async () => {
+	const copied = [];
+	let renders = 0;
+	let snapshot = {
+		running: 2,
+		total: 3,
+		sessionName: "pi-jobs-abc123",
+		attachCommand: "tmux attach -t pi-jobs-abc123",
+		inCurrentTmux: false,
+	};
+	const styledTheme = {
+		fg: (color, text) => `<${color}>${text}</${color}>`,
+		bg: (_c, text) => text,
+		bold: (text) => `<b>${text}</b>`,
+	};
+	const widget = createTmuxJobsWidget({
+		getSnapshot: () => snapshot,
+		onCopy: async (cmd) => {
+			copied.push(cmd);
+		},
+		requestRender: () => {
+			renders++;
+		},
+		theme: styledTheme,
+		copyFeedbackMs: 50,
+	});
+
+	const line = widget.render(240)[0];
+	assert.match(line, /<warning><b>● tmux jobs: 2 running<\/b><\/warning>/);
+	assert.match(line, /1 done/);
+	assert.match(line, /<accent><b>tmux attach -t pi-jobs-abc123<\/b><\/accent>/);
+	assert.match(line, /\(click to copy\)/);
+
+	// Width safety across narrow and wide viewports
+	for (const width of [20, 60, 120]) {
+		const lines = widget.render(width);
+		assert.equal(lines.length, 1);
+		assert.ok(visibleWidth(lines[0]) <= width);
+	}
+
+	// Non-left clicks / scroll do not copy
+	assert.equal(widget.handleMouse(mouseEvent("click", "right")), undefined);
+	assert.equal(widget.handleMouse(mouseEvent("wheel", "none")), undefined);
+	assert.deepEqual(copied, []);
+
+	// Left-click copies attach command and flashes ✓ copied
+	assert.deepEqual(widget.handleMouse(mouseEvent("click", "left")), { handled: true, render: true });
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.deepEqual(copied, ["tmux attach -t pi-jobs-abc123"]);
+	assert.match(widget.render(240)[0], /✓ copied/);
+	assert.ok(renders >= 1);
+
+	// Wait for feedback timer to clear
+	await new Promise((resolve) => setTimeout(resolve, 70));
+	assert.match(widget.render(240)[0], /\(click to copy\)/);
+
+	// Zero running switches to muted style
+	snapshot = { ...snapshot, running: 0, total: 2 };
+	assert.match(widget.render(240)[0], /<muted>○ tmux jobs: 0 running · 2 done<\/muted>/);
+
+	// Undefined snapshot renders empty
+	snapshot = undefined;
+	assert.deepEqual(widget.render(160), []);
+	widget.dispose();
 });

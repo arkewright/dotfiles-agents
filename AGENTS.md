@@ -28,6 +28,10 @@ Locally customized files (update as local edits are added or removed):
 - `AGENTS/AGENTS.md`:
   - Changed the first rule under `## Communication` to default to minimalist replies unless the user includes `fu` in the request.
   - Appended `## Behavior Contract` (`ro`/`rw`/`yolo` automation levels, documentation/command/plaintext-password rules, and Markdown link formatting rule).
+- `extensions-pi/jobs/`:
+  - `tmux-runner.mjs` + `jobs.ts`: run every background job in a tmux window (reusing the active tmux session when Pi already runs in tmux, or one shared per-Pi session otherwise), keep `job.name` strictly synced with tmux window name, add `job.rename()`, and chain large finite timeouts to avoid 32-bit `setTimeout` overflow.
+  - `index.ts` + `renderers.ts`: add `job_rename` tool, `/jobs copy` and `/jobs rename`, `belowEditor` TUI widget highlighting live tmux job counts and click-to-copy `tmux attach` command, and async job naming via `utility-model` (using a direct-instruction system prompt without persona framing; keeps random hex string when `utility-model` is absent or unset).
+  - `justfile`, `README.md`, `tests/*`: isolated `-L` tmux testing, TUI widget and `utility-model` integration coverage.
 - `extensions-pi/subagent-cost/`:
   - `ledger.ts`: walk up to nearest existing ancestor in `sessionPath()` and safely create missing parent session directories in `prepareDirectory()` for Pi 1.10+ lazy session directory creation.
   - `index.ts`: replaced exact `ADAPTER_VERSIONS` check with `isSupportedPiVersion()` allowing legacy `1.0.4`/`1.1.0`/`1.2.0` and all versions `>=1.10.0`.

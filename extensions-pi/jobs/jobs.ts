@@ -1,14 +1,16 @@
 /**
- * Job engine for the jobs extension: one background command per job, in its own process group,
- * with output under $XDG_RUNTIME_DIR/pi-jobs/<id>/ (or a uid-scoped tmpdir fallback). Process-wide
- * state lives on globalThis so it survives /reload. On pi exit, live jobs are killed and the files
- * this process created are removed.
+ * Job engine for the jobs extension: every background command runs in a tmux window (inside the
+ * current tmux session when Pi already runs in tmux, or in one shared per-Pi tmux session
+ * otherwise), in its own detached process group, with output under `$XDG_RUNTIME_DIR/pi-jobs/<id>/`
+ * (or a uid-scoped tmpdir fallback). Process-wide state lives on `globalThis` so it survives
+ * `/reload`. On Pi exit, live jobs are killed, owned tmux resources are cleaned up, and files this
+ * process created are removed.
  *
  * Dependency-free on purpose: the shell config is injected (or resolved lazily from pi), so the
  * engine can be unit-tested with `node --test` without resolving the pi package.
  */
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
 	closeSync,
@@ -21,11 +23,21 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { constants as osConstants, tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const MAX_RETAINED_JOBS = 64;
 const LINGER_PRUNE_MS = 10_000;
+/** Node.js setTimeout 32-bit signed int ceiling (~24.8 days). Chained so huge finite timeouts never overflow. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_UNIX_SOCKET_BYTES = 95;
+const RUNNER_CONNECT_TIMEOUT_MS = 10_000;
+const TMUX_CMD_TIMEOUT_MS = 5_000;
+const MAX_JOB_NAME_LEN = 64;
+
+const RUNNER_PATH = fileURLToPath(new URL("./tmux-runner.mjs", import.meta.url));
 
 /**
  * Jobs root: `$XDG_RUNTIME_DIR/pi-jobs`, the per-user, ephemeral directory the system already owns
@@ -55,7 +67,7 @@ export function ensurePrivateDir(path: string): void {
 export interface ShellConfig {
 	shell: string;
 	args: string[];
-	commandTransport?: "argv" | "stdin";
+	commandTransport?: "argv" | "stdin" | "env";
 }
 
 export interface JobStatus {
@@ -64,6 +76,16 @@ export interface JobStatus {
 	timedOut: boolean;
 	/** Other processes in the group were still running when the command exited. */
 	leftRunning: boolean;
+}
+
+export interface TmuxSessionInfo {
+	sessionName: string;
+	/** True when this Pi created the session and owns tearing it down on exit. */
+	owned: boolean;
+	/** True when Pi itself was launched inside this tmux session. */
+	inCurrentTmux: boolean;
+	/** Optional `-L <socket>` name (used for isolated tests or explicit socket overrides). */
+	socket?: string;
 }
 
 export function killGroup(pid: number, signal: NodeJS.Signals = "SIGKILL"): void {
@@ -96,12 +118,111 @@ export function toExitCode(status: JobStatus): number {
 	return status.code ?? 128 + (status.signal ? (osConstants.signals[status.signal] ?? 0) : 0);
 }
 
+/** Sanitize a job / tmux window name: strip ANSI/control chars, collapse spaces, clamp length. */
+export function sanitizeJobName(raw: string): string | undefined {
+	const cleaned = raw
+		.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+		.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+		.replace(/[\x00-\x1f\x7f]/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!cleaned) return undefined;
+	return cleaned.length <= MAX_JOB_NAME_LEN ? cleaned : cleaned.slice(0, MAX_JOB_NAME_LEN).trimEnd();
+}
+
+export function tmuxSocketName(): string | undefined {
+	const raw = process.env.PI_JOBS_TMUX_SOCKET?.trim();
+	return raw ? raw : undefined;
+}
+
+function tmuxEnvForSocket(socket: string | undefined): NodeJS.ProcessEnv {
+	if (!socket) return process.env;
+	const rawTmux = process.env.TMUX;
+	if (!rawTmux) return process.env;
+	const ambientSocket = basename(rawTmux.split(",")[0] ?? "");
+	if (ambientSocket === socket) return process.env;
+	// Explicit test/override socket differs from ambient $TMUX; strip $TMUX so tmux honors -L cleanly.
+	const env: NodeJS.ProcessEnv = { ...process.env };
+	delete env.TMUX;
+	delete env.TMUX_PANE;
+	return env;
+}
+
+function tmuxBaseArgs(socket: string | undefined): string[] {
+	return socket ? ["-L", socket] : [];
+}
+
+function runTmux(args: string[], socket: string | undefined): Promise<string> {
+	return new Promise((resolve, reject) => {
+		execFile(
+			"tmux",
+			[...tmuxBaseArgs(socket), ...args],
+			{ encoding: "utf8", timeout: TMUX_CMD_TIMEOUT_MS, env: tmuxEnvForSocket(socket) },
+			(error, stdout, stderr) => {
+				if (error) {
+					const detail = stderr?.trim() || error.message;
+					const wrapped = new Error(`tmux ${args[0] ?? ""} failed: ${detail}`);
+					(wrapped as NodeJS.ErrnoException).code = (error as NodeJS.ErrnoException).code;
+					reject(wrapped);
+					return;
+				}
+				resolve(stdout.trim());
+			},
+		);
+	});
+}
+
+function runTmuxSync(args: string[], socket: string | undefined): string | undefined {
+	try {
+		return execFileSync("tmux", [...tmuxBaseArgs(socket), ...args], {
+			encoding: "utf8",
+			timeout: TMUX_CMD_TIMEOUT_MS,
+			stdio: ["ignore", "pipe", "pipe"],
+			env: tmuxEnvForSocket(socket),
+		}).trim();
+	} catch {
+		return undefined;
+	}
+}
+
+function shellQuoteIfNeeded(value: string): string {
+	if (/^[A-Za-z0-9._:@/-]+$/.test(value)) return value;
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/** Copyable command to attach to the tmux session running this Pi's jobs. */
+export function tmuxAttachCommand(sessionName: string, socket?: string): string {
+	const prefix = socket ? `tmux -L ${shellQuoteIfNeeded(socket)}` : "tmux";
+	return `${prefix} attach -t ${shellQuoteIfNeeded(sessionName)}`;
+}
+
+/** Detect the tmux session Pi itself is currently running inside, if any. */
+export function detectCurrentTmuxSession(socket = tmuxSocketName()): string | undefined {
+	const rawTmux = process.env.TMUX?.trim();
+	if (!rawTmux) return undefined;
+	if (socket) {
+		const ambientSocket = basename(rawTmux.split(",")[0] ?? "");
+		if (ambientSocket !== socket) return undefined;
+	}
+	const pane = process.env.TMUX_PANE?.trim();
+	const args = pane
+		? ["display-message", "-p", "-t", pane, "#{session_name}"]
+		: ["display-message", "-p", "#{session_name}"];
+	const name = runTmuxSync(args, socket);
+	return name && name.length > 0 ? name : undefined;
+}
+
 interface Registry {
 	jobs: Map<string, Job>;
 	files: Set<string>;
 	lingeringGroups: Set<number>;
+	tmux: TmuxSessionInfo | undefined;
+	tmuxWindows: Set<string>;
+	tmuxQueue: Promise<unknown>;
 	/** Delivery used for completion and watch notifications; replaced on every extension load. */
 	notify: (text: string) => void;
+	/** UI refresh hook fired when job count, status, or names change; replaced on every load. */
+	onChange: () => void;
 	onExit: () => void;
 }
 
@@ -110,7 +231,11 @@ export const registry: Registry = ((globalThis as { __piJobs?: Registry }).__piJ
 		jobs: new Map(),
 		files: new Set(),
 		lingeringGroups: new Set(),
+		tmux: undefined,
+		tmuxWindows: new Set(),
+		tmuxQueue: Promise.resolve(),
 		notify: () => {},
+		onChange: () => {},
 		onExit: () => {},
 	};
 	process.once("exit", () => created.onExit());
@@ -121,14 +246,35 @@ export const registry: Registry = ((globalThis as { __piJobs?: Registry }).__piJ
 	return created;
 })());
 
+// Backfill fields if an older load created globalThis.__piJobs before /reload.
+registry.tmuxWindows ??= new Set();
+registry.tmuxQueue ??= Promise.resolve();
+registry.onChange ??= () => {};
+
 registry.onExit = () => {
 	for (const job of registry.jobs.values()) job.kill();
 	for (const pgid of registry.lingeringGroups) killGroup(pgid);
+
+	const tmux = registry.tmux;
+	if (tmux) {
+		if (tmux.owned) {
+			runTmuxSync(["kill-session", "-t", `=${tmux.sessionName}`], tmux.socket);
+		} else {
+			// Running inside a pre-existing user tmux session: kill ONLY the job windows we created.
+			for (const windowId of registry.tmuxWindows) {
+				runTmuxSync(["kill-window", "-t", windowId], tmux.socket);
+			}
+		}
+		registry.tmux = undefined;
+		registry.tmuxWindows.clear();
+	}
+
 	const dirs = new Set<string>();
 	for (const file of registry.files) {
 		rmSync(file, { force: true });
 		dirs.add(dirname(file));
 	}
+	registry.files.clear();
 	for (const dir of [...dirs, rootDir()]) {
 		try {
 			rmdirSync(dir);
@@ -143,14 +289,315 @@ export function removeFile(path: string): void {
 	registry.files.delete(path);
 }
 
-/** One background command from spawn to exit: a stable id, a deadline, a single exit status. */
+/** Active tmux session info for this Pi process (undefined until the first job starts). */
+export function getTmuxSession(): TmuxSessionInfo | undefined {
+	return registry.tmux;
+}
+
+function enqueueTmux<T>(fn: () => Promise<T>): Promise<T> {
+	const next = registry.tmuxQueue.then(fn, fn);
+	registry.tmuxQueue = next.then(
+		() => undefined,
+		() => undefined,
+	);
+	return next;
+}
+
+async function resolveTmuxTarget(): Promise<TmuxSessionInfo> {
+	const socket = tmuxSocketName();
+	if (registry.tmux && registry.tmux.socket === socket) {
+		return registry.tmux;
+	}
+
+	const currentSession = detectCurrentTmuxSession(socket);
+	if (currentSession) {
+		registry.tmux = {
+			sessionName: currentSession,
+			owned: false,
+			inCurrentTmux: true,
+			socket,
+		};
+		return registry.tmux;
+	}
+
+	const envSession = process.env.PI_JOBS_TMUX_SESSION?.trim();
+	if (envSession) {
+		const alreadyExists = runTmuxSync(["has-session", "-t", `=${envSession}`], socket) !== undefined;
+		registry.tmux = {
+			sessionName: envSession,
+			owned: !alreadyExists,
+			inCurrentTmux: false,
+			socket,
+		};
+		return registry.tmux;
+	}
+
+	registry.tmux = {
+		sessionName: `pi-jobs-${randomBytes(3).toString("hex")}`,
+		owned: true,
+		inCurrentTmux: false,
+		socket,
+	};
+	return registry.tmux;
+}
+
+async function openTmuxWindow(options: {
+	windowName: string;
+	cwd: string;
+	endpoint: string;
+}): Promise<{ session: TmuxSessionInfo; windowId: string }> {
+	return enqueueTmux(async () => {
+		const session = await resolveTmuxTarget();
+		const runnerArgs = [process.execPath, RUNNER_PATH, options.endpoint];
+		let windowId: string;
+		try {
+			windowId = await runTmux(
+				[
+					"new-window",
+					"-d",
+					"-t",
+					`=${session.sessionName}:`,
+					"-n",
+					options.windowName,
+					"-c",
+					options.cwd,
+					"-P",
+					"-F",
+					"#{window_id}",
+					"--",
+					...runnerArgs,
+				],
+				session.socket,
+			);
+		} catch (newWindowError) {
+			if ((newWindowError as NodeJS.ErrnoException).code === "ENOENT") {
+				throw new Error("tmux is required to run background jobs, but `tmux` was not found in PATH.");
+			}
+			// Session does not exist yet (or was closed externally); create it lazily now.
+			windowId = await runTmux(
+				[
+					"new-session",
+					"-d",
+					"-s",
+					session.sessionName,
+					"-n",
+					options.windowName,
+					"-c",
+					options.cwd,
+					"-P",
+					"-F",
+					"#{window_id}",
+					"--",
+					...runnerArgs,
+				],
+				session.socket,
+			);
+			// If we had to create the session ourselves, we own tearing it down on exit.
+			if (!session.inCurrentTmux) session.owned = true;
+		}
+
+		// Configure per-window options only (never mutate the user's whole tmux session).
+		for (const [opt, val] of [
+			["remain-on-exit", "on"],
+			["automatic-rename", "off"],
+			["allow-rename", "off"],
+		] as const) {
+			await runTmux(["set-window-option", "-t", windowId, opt, val], session.socket).catch(() => {});
+		}
+
+		registry.tmuxWindows.add(windowId);
+		return { session, windowId };
+	});
+}
+
+function renameTmuxWindowSync(windowId: string, newName: string, socket: string | undefined): void {
+	runTmuxSync(["rename-window", "-t", windowId, "--", newName], socket);
+}
+
+function killTmuxWindowSync(windowId: string, socket: string | undefined): void {
+	runTmuxSync(["kill-window", "-t", windowId], socket);
+	registry.tmuxWindows.delete(windowId);
+}
+
+interface ControlHandle {
+	socket: Socket;
+	onMessage: (listener: (msg: Record<string, unknown>) => void) => void;
+	onClose: (listener: () => void) => void;
+}
+
+interface ControlServerHandle {
+	endpoint: string;
+	waitForRunner: (spec: Record<string, unknown>) => Promise<{ pid: number; runnerPid?: number; control: ControlHandle }>;
+	abort: () => void;
+}
+
+async function startControlServer(dir: string): Promise<ControlServerHandle> {
+	const sockPath = join(dir, "s");
+	const useUnix = Buffer.byteLength(sockPath, "utf8") < MAX_UNIX_SOCKET_BYTES;
+	const token = useUnix ? undefined : randomBytes(16).toString("hex");
+	const server: Server = createServer();
+	server.unref();
+
+	let cleanedSock = false;
+	const unlinkSock = () => {
+		if (!useUnix || cleanedSock) return;
+		cleanedSock = true;
+		try {
+			rmSync(sockPath, { force: true });
+		} catch {
+			// Already gone.
+		}
+	};
+
+	const endpoint = await new Promise<string>((resolve, reject) => {
+		server.once("error", (error) => {
+			unlinkSock();
+			reject(error);
+		});
+		if (useUnix) {
+			server.listen(sockPath, () => resolve(`unix:${sockPath}`));
+		} else {
+			server.listen(0, "127.0.0.1", () => {
+				const addr = server.address() as AddressInfo;
+				resolve(`tcp:${addr.port}:${token}`);
+			});
+		}
+	});
+
+	let activeSocket: Socket | undefined;
+	const closeServer = () => {
+		try {
+			server.close();
+		} catch {}
+		unlinkSock();
+	};
+
+	const waitForRunner = (spec: Record<string, unknown>) =>
+		new Promise<{ pid: number; runnerPid?: number; control: ControlHandle }>((resolve, reject) => {
+			let settled = false;
+			const timer = setTimeout(() => {
+				if (settled) return;
+				settled = true;
+				closeServer();
+				activeSocket?.destroy();
+				reject(new Error(`Timed out waiting for tmux job runner to start (${RUNNER_CONNECT_TIMEOUT_MS / 1000}s)`));
+			}, RUNNER_CONNECT_TIMEOUT_MS);
+			timer.unref();
+
+			const fail = (error: Error) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				closeServer();
+				activeSocket?.destroy();
+				reject(error);
+			};
+
+			server.on("connection", (socket) => {
+				socket.on("error", () => {});
+				let authed = useUnix;
+				let specSent = false;
+				let buffer = "";
+				const listeners = new Set<(msg: Record<string, unknown>) => void>();
+				const closeListeners = new Set<() => void>();
+
+				const control: ControlHandle = {
+					socket,
+					onMessage: (fn) => listeners.add(fn),
+					onClose: (fn) => closeListeners.add(fn),
+				};
+
+				const dispatchSpec = () => {
+					if (specSent) return;
+					specSent = true;
+					activeSocket = socket;
+					closeServer();
+					socket.write(`${JSON.stringify({ type: "spec", spec })}\n`);
+				};
+
+				if (authed) dispatchSpec();
+
+				socket.on("data", (chunk) => {
+					buffer += chunk.toString("utf8");
+					for (;;) {
+						const nl = buffer.indexOf("\n");
+						if (nl < 0) break;
+						const line = buffer.slice(0, nl);
+						buffer = buffer.slice(nl + 1);
+						if (!line) continue;
+						let msg: Record<string, unknown>;
+						try {
+							msg = JSON.parse(line) as Record<string, unknown>;
+						} catch {
+							continue;
+						}
+						if (!authed) {
+							if (msg.type === "auth" && msg.token === token) {
+								authed = true;
+								dispatchSpec();
+							} else {
+								socket.destroy();
+							}
+							continue;
+						}
+						if (!settled) {
+							if (msg.type === "spawn" && typeof msg.pid === "number") {
+								settled = true;
+								clearTimeout(timer);
+								resolve({
+									pid: msg.pid,
+									runnerPid: typeof msg.runnerPid === "number" ? msg.runnerPid : undefined,
+									control,
+								});
+								continue;
+							}
+							if (msg.type === "error") {
+								const err = new Error(typeof msg.message === "string" ? msg.message : "command failed to start");
+								if (typeof msg.code === "string") (err as NodeJS.ErrnoException).code = msg.code;
+								fail(err);
+								continue;
+							}
+						}
+						for (const fn of listeners) fn(msg);
+					}
+				});
+
+				socket.once("close", () => {
+					if (!settled) {
+						fail(new Error("tmux job runner exited before starting command"));
+						return;
+					}
+					for (const fn of closeListeners) fn();
+				});
+			});
+		});
+
+	return {
+		endpoint,
+		waitForRunner,
+		abort: () => {
+			closeServer();
+			activeSocket?.destroy();
+		},
+	};
+}
+
+/** One background command from spawn to exit: a stable id, tmux window, deadline, and exit status. */
 export class Job {
 	readonly id: string;
 	readonly pid: number;
 	readonly command: string;
-	readonly name: string | undefined;
+	/** Job name — kept strictly equal to the tmux window name and updatable via `rename()`. */
+	name: string;
+	/** True when `job_start` was given an explicit `name`; false when initialized with a random string. */
+	readonly explicitName: boolean;
+	/** Monotonically incremented on every rename so stale async naming responses never overwrite newer names. */
+	nameVersion = 0;
 	readonly dir: string;
 	readonly startedAt: number;
+	readonly tmuxSession: string;
+	readonly tmuxWindowId: string;
+	readonly tmuxSocket: string | undefined;
 	/** Set once the model has been given the final status, so completion is not delivered twice. */
 	observed = false;
 	/** Live `job_watch` subscriptions; while any is active it owns the job's exit notification. */
@@ -161,51 +608,88 @@ export class Job {
 	heartbeatSeconds = 0;
 	status: JobStatus | undefined;
 	readonly done: Promise<JobStatus>;
-	private child: ChildProcess;
+	private control: ControlHandle;
 	private timedOut = false;
 	private killed = false;
+	private deadlineAt: number | undefined;
 	private deadline: NodeJS.Timeout | undefined;
 
 	constructor(
-		child: ChildProcess,
+		control: ControlHandle,
 		options: {
 			id: string;
+			pid: number;
 			command: string;
-			name?: string;
+			name: string;
+			explicitName: boolean;
 			dir: string;
+			tmuxSession: string;
+			tmuxWindowId: string;
+			tmuxSocket?: string;
 			timeoutSeconds?: number;
 			reapGroup?: boolean;
 		},
 	) {
-		if (child.pid === undefined) throw new Error("command failed to start");
-		this.child = child;
+		this.control = control;
 		this.id = options.id;
-		this.pid = child.pid;
+		this.pid = options.pid;
 		this.command = options.command;
 		this.name = options.name;
+		this.explicitName = options.explicitName;
 		this.dir = options.dir;
 		this.startedAt = Date.now();
-		if (options.timeoutSeconds !== undefined) {
-			this.deadline = setTimeout(() => {
-				this.timedOut = true;
-				this.kill();
-			}, options.timeoutSeconds * 1000);
-			this.deadline.unref();
+		this.tmuxSession = options.tmuxSession;
+		this.tmuxWindowId = options.tmuxWindowId;
+		this.tmuxSocket = options.tmuxSocket;
+
+		if (options.timeoutSeconds !== undefined && Number.isFinite(options.timeoutSeconds) && options.timeoutSeconds > 0) {
+			this.deadlineAt = this.startedAt + options.timeoutSeconds * 1000;
+			this.armDeadline();
 		}
+
 		this.done = new Promise((resolve) => {
-			child.once("exit", (code, signal) => {
+			let settled = false;
+			const settle = (code: number | null, signal: NodeJS.Signals | null) => {
+				if (settled) return;
+				settled = true;
 				if (this.deadline) clearTimeout(this.deadline);
+				this.deadline = undefined;
 				this.heartbeatAt = undefined;
-				// Reaping ends background processes with the command, as a sandbox policy may require.
 				if (options.reapGroup) killGroup(this.pid);
-				// After our own group kill, members may still be dying; only a natural exit can leave some behind.
 				const leftRunning = !this.killed && !options.reapGroup && groupAlive(this.pid);
 				if (leftRunning) registry.lingeringGroups.add(this.pid);
 				const status: JobStatus = { code, signal, timedOut: this.timedOut, leftRunning };
 				this.status = status;
+				this.control.socket.unref();
 				resolve(status);
+				registry.onChange();
+			};
+
+			control.onMessage((msg) => {
+				if (msg.type !== "exit") return;
+				const code = typeof msg.code === "number" ? msg.code : null;
+				const signal = typeof msg.signal === "string" ? (msg.signal as NodeJS.Signals) : null;
+				settle(code, signal);
+			});
+
+			control.onClose(() => {
+				// Runner died or tmux window was killed externally before reporting an exit event.
+				if (settled) return;
+				settle(null, this.killed ? "SIGKILL" : "SIGHUP");
 			});
 		});
+	}
+
+	private armDeadline(): void {
+		if (this.deadlineAt === undefined || this.status !== undefined) return;
+		const remaining = this.deadlineAt - Date.now();
+		if (remaining <= 0) {
+			this.timedOut = true;
+			this.kill();
+			return;
+		}
+		this.deadline = setTimeout(() => this.armDeadline(), Math.min(remaining, MAX_TIMEOUT_MS));
+		this.deadline.unref();
 	}
 
 	get stdoutPath(): string {
@@ -232,8 +716,33 @@ export class Job {
 		return join(this.dir, "started");
 	}
 
+	get namePath(): string {
+		return join(this.dir, "name");
+	}
+
+	get tmuxPath(): string {
+		return join(this.dir, "tmux");
+	}
+
 	get running(): boolean {
 		return this.status === undefined;
+	}
+
+	/** Update both `job.name` and its tmux window name so they stay strictly identical. */
+	rename(rawName: string): string {
+		const sanitized = sanitizeJobName(rawName);
+		if (!sanitized) throw new Error("Job name cannot be empty.");
+		this.name = sanitized;
+		this.nameVersion++;
+		registry.files.add(this.namePath);
+		try {
+			writeFileSync(this.namePath, `${sanitized}\n`);
+		} catch {
+			// Best-effort companion file update.
+		}
+		renameTmuxWindowSync(this.tmuxWindowId, sanitized, this.tmuxSocket);
+		registry.onChange();
+		return sanitized;
 	}
 
 	signal(signal: NodeJS.Signals): void {
@@ -247,7 +756,7 @@ export class Job {
 
 	/** Stop tying the job to its caller and record its status in `<id>/status` when it ends. */
 	detach(): void {
-		this.child.unref();
+		this.control.socket.unref();
 		registry.files.add(this.statusPath);
 		void this.done.then((status) => {
 			let text = describeStatus(status);
@@ -263,7 +772,7 @@ export class Job {
 
 	/** Keep the process alive until this job exits; the counterpart to detach()'s unref. */
 	keepAlive(): void {
-		this.child.ref();
+		this.control.socket.ref();
 	}
 
 	/** Arm the first liveness heartbeat relative to job start, so an older job is reported sooner. */
@@ -311,74 +820,96 @@ export async function startJob(options: StartJobOptions): Promise<Job> {
 	ensurePrivateDir(dir);
 	const stdoutPath = join(dir, "stdout");
 	const stderrPath = join(dir, "stderr");
-	const commandFromStdin = shell.commandTransport === "stdin";
 
-	const fds: number[] = [];
-	const open = (path: string) => {
-		registry.files.add(path);
-		const fd = openSync(path, "w");
-		fds.push(fd);
-		return fd;
-	};
-	let child: ChildProcess;
+	// Pre-create log files so callers (like job_watch) can inspect them immediately.
+	registry.files.add(stdoutPath);
+	registry.files.add(stderrPath);
+	closeSync(openSync(stdoutPath, "w", 0o600));
+	closeSync(openSync(stderrPath, "w", 0o600));
+
+	const explicitSanitized = options.name ? sanitizeJobName(options.name) : undefined;
+	const initialName = explicitSanitized ?? id.slice(0, 8);
+	const explicitName = explicitSanitized !== undefined;
+
+	const controlServer = await startControlServer(dir);
+	let opened: { session: TmuxSessionInfo; windowId: string } | undefined;
+
 	try {
-		const outFd = open(stdoutPath);
-		const errFd = open(stderrPath);
-		child = spawn(shell.shell, commandFromStdin ? shell.args : [...shell.args, options.command], {
+		const runnerReady = controlServer.waitForRunner({
+			id,
+			name: initialName,
+			command: options.command,
 			cwd: options.cwd,
-			env: options.env,
-			detached: true,
-			stdio: [commandFromStdin ? "pipe" : "ignore", outFd, errFd],
+			shell,
+			env: options.env ?? process.env,
+			stdoutPath,
+			stderrPath,
+			reapGroup: options.reapGroup ?? false,
 		});
-	} finally {
-		for (const fd of fds) closeSync(fd);
+
+		opened = await openTmuxWindow({
+			windowName: initialName,
+			cwd: options.cwd,
+			endpoint: controlServer.endpoint,
+		});
+
+		const { pid, control } = await runnerReady;
+
+		const job = new Job(control, {
+			id,
+			pid,
+			command: options.command,
+			name: initialName,
+			explicitName,
+			dir,
+			tmuxSession: opened.session.sessionName,
+			tmuxWindowId: opened.windowId,
+			tmuxSocket: opened.session.socket,
+			timeoutSeconds: options.timeoutSeconds,
+			reapGroup: options.reapGroup,
+		});
+
+		registry.files.add(job.pgidPath);
+		registry.files.add(job.commandPath);
+		registry.files.add(job.startedPath);
+		registry.files.add(job.namePath);
+		registry.files.add(job.tmuxPath);
+		try {
+			writeFileSync(job.pgidPath, `${job.pid}\n`);
+			writeFileSync(job.commandPath, `${options.command}\n`);
+			writeFileSync(job.startedPath, `${new Date(job.startedAt).toISOString()}\n`);
+			writeFileSync(job.namePath, `${job.name}\n`);
+			writeFileSync(job.tmuxPath, `${job.tmuxSession}\t${job.tmuxWindowId}\n`);
+		} catch {
+			// The job still runs; only companion files failed.
+		}
+
+		registry.jobs.set(id, job);
+		pruneJobs();
+		registry.onChange();
+		return job;
+	} catch (error) {
+		controlServer.abort();
+		if (opened) killTmuxWindowSync(opened.windowId, opened.session.socket);
+		removeFile(stdoutPath);
+		removeFile(stderrPath);
+		try {
+			rmdirSync(dir);
+		} catch {
+			// Directory already gone or not empty.
+		}
+		throw error;
 	}
-	if (commandFromStdin) {
-		child.stdin?.on("error", () => {});
-		child.stdin?.end(options.command);
-	}
-	return new Promise((resolve, reject) => {
-		child.once("spawn", () => {
-			const job = new Job(child, {
-				id,
-				command: options.command,
-				name: options.name,
-				dir,
-				timeoutSeconds: options.timeoutSeconds,
-				reapGroup: options.reapGroup,
-			});
-			registry.files.add(job.pgidPath);
-			registry.files.add(job.commandPath);
-			registry.files.add(job.startedPath);
-			try {
-				writeFileSync(job.pgidPath, `${job.pid}\n`);
-				writeFileSync(job.commandPath, `${options.command}\n`);
-				writeFileSync(job.startedPath, `${new Date(job.startedAt).toISOString()}\n`);
-			} catch {
-				// The job still runs; only the companion files failed.
-			}
-			registry.jobs.set(id, job);
-			pruneJobs();
-			resolve(job);
-		});
-		child.once("error", (error) => {
-			removeFile(stdoutPath);
-			removeFile(stderrPath);
-			try {
-				rmdirSync(dir);
-			} catch {
-				// Directory already gone or not empty.
-			}
-			reject(error);
-		});
-	});
 }
 
 function pruneJobs(): void {
 	if (registry.jobs.size <= MAX_RETAINED_JOBS) return;
 	for (const [id, job] of registry.jobs) {
 		if (registry.jobs.size <= MAX_RETAINED_JOBS) break;
-		if (!job.running) registry.jobs.delete(id);
+		if (!job.running) {
+			killTmuxWindowSync(job.tmuxWindowId, job.tmuxSocket);
+			registry.jobs.delete(id);
+		}
 	}
 }
 

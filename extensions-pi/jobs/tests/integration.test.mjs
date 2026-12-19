@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,13 +14,20 @@ const sdkPath = process.env.PI_SDK_PATH;
 // Keep the liveness heartbeat short so the one-shot hold surfaces it within the test.
 process.env.PI_JOBS_HEARTBEAT_SECONDS = "1";
 
-async function waitFor(predicate, timeoutMs = 3000) {
+async function waitFor(predicate, timeoutMs = 4000) {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		if (predicate()) return;
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		await new Promise((resolve) => setTimeout(resolve, 15));
 	}
 	throw new Error("waitFor timed out");
+}
+
+function tmuxOut(args, socket) {
+	return execFileSync("tmux", ["-L", socket, ...args], {
+		encoding: "utf8",
+		env: { ...process.env, TMUX: "", TMUX_PANE: "" },
+	}).trim();
 }
 
 test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
@@ -27,22 +36,51 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 	const base = mkdtempSync(join(homedir(), ".cache", "pi-jobs-integration-"));
 	const cwd = join(base, "project");
 	const agentDir = join(base, "agent");
+	const tmuxSocket = `pi-jobs-int-${randomBytes(4).toString("hex")}`;
 	mkdirSync(cwd);
 	mkdirSync(agentDir);
 	const previousRuntimeDir = process.env.XDG_RUNTIME_DIR;
 	const previousCacheHome = process.env.XDG_CACHE_HOME;
+	const previousTmuxSocket = process.env.PI_JOBS_TMUX_SOCKET;
+	const previousTmux = process.env.TMUX;
+	const previousPane = process.env.TMUX_PANE;
 	process.env.XDG_RUNTIME_DIR = base;
-	// Jobs run in the bash sandbox, which builds its helper under the cache home.
 	process.env.XDG_CACHE_HOME = join(base, "cache");
+	process.env.PI_JOBS_TMUX_SOCKET = tmuxSocket;
+	delete process.env.TMUX;
+	delete process.env.TMUX_PANE;
+
+	// Stub utility-model sibling extension controlled by globalThis.__utilityStub.
+	const utilityStubPath = join(base, "utility-stub.ts");
+	writeFileSync(
+		utilityStubPath,
+		`export default function (pi) {
+			pi.events.on("pi.utility-model:get", (reply) => {
+				const stub = globalThis.__utilityStub;
+				if (stub && typeof reply === "function") reply(stub);
+			});
+		}\n`,
+	);
 
 	const errors = [];
 	let session;
 	t.after(() => {
 		session?.dispose?.();
+		registry.onExit();
+		delete globalThis.__utilityStub;
+		try {
+			execFileSync("tmux", ["-L", tmuxSocket, "kill-server"], { stdio: "ignore" });
+		} catch {}
 		if (previousRuntimeDir === undefined) delete process.env.XDG_RUNTIME_DIR;
 		else process.env.XDG_RUNTIME_DIR = previousRuntimeDir;
 		if (previousCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
 		else process.env.XDG_CACHE_HOME = previousCacheHome;
+		if (previousTmuxSocket === undefined) delete process.env.PI_JOBS_TMUX_SOCKET;
+		else process.env.PI_JOBS_TMUX_SOCKET = previousTmuxSocket;
+		if (previousTmux === undefined) delete process.env.TMUX;
+		else process.env.TMUX = previousTmux;
+		if (previousPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = previousPane;
 		rmSync(base, { recursive: true, force: true });
 	});
 
@@ -54,7 +92,7 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 		noPromptTemplates: true,
 		noThemes: true,
 		noContextFiles: true,
-		additionalExtensionPaths: [new URL("../index.ts", import.meta.url).pathname],
+		additionalExtensionPaths: [utilityStubPath, new URL("../index.ts", import.meta.url).pathname],
 	});
 	await loader.reload();
 
@@ -68,15 +106,14 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 	).session;
 	await session.bindExtensions({ onError: (error) => errors.push(error.error), mode: "print" });
 	assert.deepEqual(errors, []);
-	// Keep the test offline: collect notifications instead of letting them start a model turn.
 	const notified = [];
 	registry.notify = (text) => notified.push(text);
 
-	// Only the in-process tools are declared; the rest is the filesystem.
+	// Four in-process tools are declared; the rest is the filesystem.
 	assert.ok(session.getToolDefinition("job_start"));
 	assert.ok(session.getToolDefinition("job_watch"));
 	assert.ok(session.getToolDefinition("job_stop"));
-	// Without the sandbox extension, job_start has no sandbox parameter and runs jobs unsandboxed.
+	assert.ok(session.getToolDefinition("job_rename"));
 	assert.equal(session.getToolDefinition("job_start").parameters.properties.sandbox, undefined);
 	for (const removed of ["job_logs", "job_wait", "job_kill", "job_signal", "job_stdin"]) {
 		assert.equal(session.getToolDefinition(removed), undefined, `${removed} is no longer a tool`);
@@ -86,7 +123,7 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 	const messageRenderer = runner.getMessageRenderer("job");
 	assert.equal(typeof messageRenderer, "function");
 	const notificationText = '[job render "preview"] exit 0\n' + Array.from({ length: 20 }, (_, i) => `output ${i + 1}`).join("\n");
-	sdk.initTheme("dark"); // No TUI or theme watcher: exercise only the transcript component.
+	sdk.initTheme("dark");
 	const notification = new sdk.CustomMessageComponent(
 		{ role: "custom", customType: "job", content: notificationText, display: true, timestamp: Date.now() },
 		messageRenderer,
@@ -113,11 +150,12 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 	notification.setExpanded(false);
 	assert.deepEqual(notification.render(80), collapsedLines);
 
-	// Tool renderers still use Pi's own result region and click expansion, with no terminal I/O.
+	// Tool renderers use Pi's own result region and click expansion, with no terminal I/O.
 	for (const [name, args, details] of [
 		["job_start", { command: "build", name: "build" }, { id: "render", pid: 12345, dir: "/private/logs" }],
 		["job_watch", { id: "render", pattern: "error" }, { id: "render" }],
 		["job_stop", { id: "render" }, { id: "render", summary: "stopped: killed by SIGTERM" }],
+		["job_rename", { id: "render", name: "build-2" }, { id: "render", summary: '"build" → "build-2"' }],
 	]) {
 		const view = new sdk.ToolExecutionComponent(name, `render-${name}`, args, {}, session.getToolDefinition(name), { requestRender() {} }, cwd);
 		const fullText = "full result details\nprivate log path and status";
@@ -145,7 +183,11 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 	});
 	assert.equal(started.isError, undefined);
 	assert.match(started.content[0].text, /You will be notified when it exits/);
-	const { id, dir, pid } = started.details;
+	const { id, dir, pid, tmuxSession, tmuxWindowId } = started.details;
+	assert.equal(typeof tmuxSession, "string");
+	assert.equal(typeof tmuxWindowId, "string");
+	assert.equal(tmuxOut(["display-message", "-p", "-t", tmuxWindowId, "#{window_name}"], tmuxSocket), "quick");
+
 	const plainTheme = { fg: (_color, text) => text, bold: (text) => text };
 	for (const [toolName, expected] of [
 		["job_watch", `job watch ${id} "quick" · 600s`],
@@ -170,6 +212,74 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 	assert.match(readFileSync(join(dir, "stderr"), "utf8"), /oops/);
 	assert.match(readFileSync(join(dir, "status"), "utf8"), /exit 0/);
 
+	// job_rename updates both job.name and the live tmux window name identically.
+	const renamed = await call("job_rename", "r1", { id, name: "quick-v2" });
+	assert.equal(renamed.details.name, "quick-v2");
+	assert.equal(getJob(id).name, "quick-v2");
+	assert.equal(tmuxOut(["display-message", "-p", "-t", tmuxWindowId, "#{window_name}"], tmuxSocket), "quick-v2");
+
+	// Naming with utility-model:
+	// Case A: utility-model installed but UNSET (empty) -> keeps random 8-char hex string, never calls completeText.
+	let completeCalls = [];
+	globalThis.__utilityStub = {
+		getConfig: () => ({}),
+		resolve: (_ctx, opts) => (opts?.fallbackToMain === false ? undefined : { model: {}, thinkingLevel: "off", source: "main" }),
+		completeText: async (_ctx, opts) => {
+			completeCalls.push(opts);
+			return { text: "should-not-run" };
+		},
+	};
+	const unsetNamed = await call("job_start", "u1", { command: "sleep 0.1" });
+	await new Promise((resolve) => setTimeout(resolve, 60));
+	assert.equal(completeCalls.length, 0, "unset utility-model must not be called for job naming");
+	assert.match(getJob(unsetNamed.details.id).name, /^[0-9a-f]{8}$/);
+	assert.equal(
+		tmuxOut(["display-message", "-p", "-t", unsetNamed.details.tmuxWindowId, "#{window_name}"], tmuxSocket),
+		getJob(unsetNamed.details.id).name,
+	);
+	await getJob(unsetNamed.details.id).done;
+
+	// Case B: utility-model installed AND configured -> direct-instruction system prompt (no "You are"), updates job & tmux window.
+	completeCalls = [];
+	globalThis.__utilityStub = {
+		getConfig: () => ({ model: "cpa/fast", thinkingLevel: "off" }),
+		resolve: () => ({ model: { provider: "cpa", id: "fast" }, thinkingLevel: "off", source: "utility" }),
+		completeText: async (_ctx, opts) => {
+			completeCalls.push(opts);
+			return { text: '"cargo-tests"\nextra explanation' };
+		},
+	};
+	const autoNamed = await call("job_start", "u2", { command: "sleep 0.3; printf ok" });
+	await waitFor(() => getJob(autoNamed.details.id).name === "cargo-tests");
+	assert.equal(completeCalls.length, 1);
+	assert.doesNotMatch(completeCalls[0].systemPrompt, /you are/i, "system prompt must not use persona framing");
+	assert.equal(completeCalls[0].fallbackToMain, false);
+	assert.equal(
+		tmuxOut(["display-message", "-p", "-t", autoNamed.details.tmuxWindowId, "#{window_name}"], tmuxSocket),
+		"cargo-tests",
+	);
+	await getJob(autoNamed.details.id).done;
+
+	// Case C: manual job_rename beats a slow in-flight utility-model response.
+	globalThis.__utilityStub = {
+		getConfig: () => ({ model: "cpa/fast", thinkingLevel: "off" }),
+		resolve: () => ({ model: { provider: "cpa", id: "fast" }, thinkingLevel: "off", source: "utility" }),
+		completeText: async () => {
+			await new Promise((resolve) => setTimeout(resolve, 150));
+			return { text: "stale-auto-name" };
+		},
+	};
+	const raced = await call("job_start", "u3", { command: "sleep 0.4" });
+	await call("job_rename", "r2", { id: raced.details.id, name: "manual-wins" });
+	await new Promise((resolve) => setTimeout(resolve, 220));
+	assert.equal(getJob(raced.details.id).name, "manual-wins");
+	assert.equal(
+		tmuxOut(["display-message", "-p", "-t", raced.details.tmuxWindowId, "#{window_name}"], tmuxSocket),
+		"manual-wins",
+	);
+	await getJob(raced.details.id).done;
+	delete globalThis.__utilityStub;
+
 	// One-shot modes hold settlement until pending jobs finish, so completion can trigger a turn.
 	const slow = await call("job_start", "s3", { command: "sleep 0.4", name: "slow" });
 	const holdStart = Date.now();
@@ -189,14 +299,12 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 		notified.some((text) => /Liveness check/.test(text) && /stuck/.test(text)),
 		`expected a liveness heartbeat: ${notified.join(" | ")}`,
 	);
-	// The nudge leaves the job alone; kill it so the process can settle and the test moves on.
 	const stuckJob = getJob(stuck.details.id);
 	stuckJob.kill();
 	await stuckJob.done;
 	await new Promise((resolve) => setTimeout(resolve, 50));
 
-	// A watched job notifies exactly once: the live watch owns the exit message, and the completion
-	// handler defers to it instead of delivering a second summary.
+	// A watched job notifies exactly once.
 	notified.length = 0;
 	const watchedJob = await call("job_start", "s4", { command: "sleep 0.2; printf 'done\\n'", name: "watched" });
 	await call("job_watch", "s5", { id: watchedJob.details.id, timeout: 5 });
@@ -212,7 +320,7 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 		command: "printf 'early-1\\nearly-2\\n'; sleep 0.4; printf 'late\\n'",
 		name: "replay",
 	});
-	await new Promise((resolve) => setTimeout(resolve, 150)); // let the early lines land before watching
+	await new Promise((resolve) => setTimeout(resolve, 180));
 	await call("job_watch", "s7", { id: early.details.id, timeout: 5 });
 	await waitFor(() => existsSync(join(early.details.dir, "status")));
 	await waitFor(() => notified.some((text) => /late/.test(text)));
@@ -254,4 +362,143 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 	assert.match(timedOut.content.at(-1).text, /job_start/);
 
 	assert.deepEqual(errors, []);
+});
+
+test("jobs TUI widget mounts, highlights live tmux count + attach command, and /jobs rename works", { skip: !sdkPath }, async (t) => {
+	const sdk = await import(pathToFileURL(sdkPath).href);
+	const { getJob, registry } = await import("../jobs.ts");
+	const base = mkdtempSync(join(homedir(), ".cache", "pi-jobs-tui-int-"));
+	const cwd = join(base, "project");
+	const agentDir = join(base, "agent");
+	const tmuxSocket = `pi-jobs-tui-${randomBytes(4).toString("hex")}`;
+	mkdirSync(cwd);
+	mkdirSync(agentDir);
+
+	const previousRuntimeDir = process.env.XDG_RUNTIME_DIR;
+	const previousTmuxSocket = process.env.PI_JOBS_TMUX_SOCKET;
+	const previousTmux = process.env.TMUX;
+	const previousPane = process.env.TMUX_PANE;
+	registry.jobs.clear();
+	registry.onExit();
+	process.env.XDG_RUNTIME_DIR = base;
+	process.env.PI_JOBS_TMUX_SOCKET = tmuxSocket;
+	delete process.env.TMUX;
+	delete process.env.TMUX_PANE;
+
+	let session;
+	t.after(() => {
+		session?.dispose?.();
+		registry.onExit();
+		registry.jobs.clear();
+		try {
+			execFileSync("tmux", ["-L", tmuxSocket, "kill-server"], { stdio: "ignore" });
+		} catch {}
+		if (previousRuntimeDir === undefined) delete process.env.XDG_RUNTIME_DIR;
+		else process.env.XDG_RUNTIME_DIR = previousRuntimeDir;
+		if (previousTmuxSocket === undefined) delete process.env.PI_JOBS_TMUX_SOCKET;
+		else process.env.PI_JOBS_TMUX_SOCKET = previousTmuxSocket;
+		if (previousTmux === undefined) delete process.env.TMUX;
+		else process.env.TMUX = previousTmux;
+		if (previousPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = previousPane;
+		rmSync(base, { recursive: true, force: true });
+	});
+
+	const loader = new sdk.DefaultResourceLoader({
+		cwd,
+		agentDir,
+		noExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+		additionalExtensionPaths: [new URL("../index.ts", import.meta.url).pathname],
+	});
+	await loader.reload();
+
+	session = (
+		await sdk.createAgentSession({
+			cwd,
+			agentDir,
+			resourceLoader: loader,
+			sessionManager: sdk.SessionManager.inMemory(),
+		})
+	).session;
+
+	const widgets = new Map();
+	const notices = [];
+	let renderRequests = 0;
+	const plainTheme = { fg: (_c, s) => s, bg: (_c, s) => s, bold: (s) => s };
+	const fakeTui = { requestRender: () => { renderRequests++; } };
+
+	await session.bindExtensions({
+		mode: "tui",
+		uiContext: {
+			select: async () => undefined,
+			confirm: async () => false,
+			input: async () => undefined,
+			notify: (msg, type) => notices.push({ msg, type }),
+			onTerminalInput: () => () => {},
+			setStatus: () => {},
+			setWorkingMessage: () => {},
+			setWorkingVisible: () => {},
+			setWorkingIndicator: () => {},
+			setHiddenThinkingLabel: () => {},
+			setWidget: (key, content, opts) => {
+				if (content === undefined) widgets.delete(key);
+				else widgets.set(key, { component: typeof content === "function" ? content(fakeTui, plainTheme) : content, opts });
+			},
+			setFooter: () => {},
+			setHeader: () => {},
+			setTitle: () => {},
+			custom: async () => undefined,
+			pasteToEditor: () => {},
+			setEditorText: () => {},
+			getEditorText: () => "",
+			editor: async () => undefined,
+			addAutocompleteProvider: () => {},
+			setEditorComponent: () => {},
+			getEditorComponent: () => undefined,
+			theme: plainTheme,
+			getAllThemes: () => [],
+			getTheme: () => undefined,
+			setTheme: () => ({ success: false }),
+			getToolsExpanded: () => false,
+			setToolsExpanded: () => {},
+		},
+	});
+	registry.notify = () => {};
+
+	assert.equal(widgets.has("jobs-tmux"), false, "widget hidden when there are no jobs");
+
+	const runner = session.extensionRunner;
+	const ctx = runner.createToolContext("tui-test");
+	const started = await session.getToolDefinition("job_start").execute("t1", { command: "sleep 30", name: "dev-srv" }, undefined, undefined, ctx);
+
+	const entry = widgets.get("jobs-tmux");
+	assert.ok(entry, "tmux widget mounted once first job starts");
+	assert.equal(entry.opts?.placement, "belowEditor");
+	const renderedRunning = entry.component.render(160).map(stripVTControlCharacters).join("\n");
+	assert.match(renderedRunning, /tmux jobs: 1 running/);
+	assert.match(renderedRunning, new RegExp(`tmux -L ${tmuxSocket} attach -t ${started.details.tmuxSession}`));
+
+	// /jobs lists tmux attach command and /jobs rename updates both job and tmux window.
+	const jobsCmd = runner.getCommand("jobs");
+	const cmdCtx = runner.createCommandContext();
+	notices.length = 0;
+	await jobsCmd.handler("", cmdCtx);
+	assert.match(notices[0].msg, /dev-srv/);
+	assert.match(notices[0].msg, new RegExp(`attach -t ${started.details.tmuxSession}`));
+
+	await jobsCmd.handler(`rename ${started.details.id} api-server`, cmdCtx);
+	assert.equal(getJob(started.details.id).name, "api-server");
+	assert.equal(tmuxOut(["display-message", "-p", "-t", started.details.tmuxWindowId, "#{window_name}"], tmuxSocket), "api-server");
+
+	// Stopping the job triggers widget redraw showing 0 running · 1 done.
+	const beforeRenders = renderRequests;
+	await session.getToolDefinition("job_stop").execute("t2", { id: started.details.id }, undefined, undefined, ctx);
+	assert.ok(renderRequests > beforeRenders);
+	const renderedDone = entry.component.render(160).map(stripVTControlCharacters).join("\n");
+	assert.match(renderedDone, /tmux jobs: 0 running · 1 done/);
+	entry.component.dispose?.();
 });
