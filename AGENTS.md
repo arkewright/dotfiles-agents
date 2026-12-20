@@ -29,20 +29,29 @@ Locally customized files (update as local edits are added or removed):
   - Changed the first rule under `## Communication` to default to minimalist replies unless the user includes `fu` in the request.
   - Appended `## Behavior Contract` (`ro`/`rw`/`yolo` automation levels, documentation/command/plaintext-password rules, and Markdown link formatting rule).
 - `extensions-pi/jobs/`:
-  - `tmux-runner.mjs` + `jobs.ts`: run every background job in a tmux window (reusing the active tmux session when Pi already runs in tmux, or one shared per-Pi session otherwise; windows close on exit with `allow-set-title off` and synced `window_name` + `pane_title`), support `pty: true` native tmux PTY mode, propagate `PI_JOB_ID`/`PI_JOB_DIR` and watch `<dir>/name` to keep `job.name` strictly synced with tmux window name, add `job.rename()`, and chain large finite timeouts to avoid 32-bit `setTimeout` overflow.
-  - `index.ts` + `renderers.ts`: add `pty` option to `job_start`, add `job_rename` tool, `/jobs copy` and `/jobs rename`, `belowEditor` TUI widget highlighting live tmux job counts and click-to-copy `tmux attach` command (with stale-context guard on disposal/reload), `agent-bus` env propagation and `pi.agent-bus:renamed` sync, and async job naming via `utility-model` (max 20 words, direct-instruction system prompt without persona framing; keeps random hex string when `utility-model` is absent or unset).
+  - `tmux-runner.mjs` + `jobs.ts`: run every background job in a tmux window (reusing the active tmux session when Pi already runs in tmux and following live session renames, or one shared per-Pi session otherwise; windows close on exit with per-window `remain-on-exit off`, `allow-set-title off`, and synced `window_name` + `pane_title`), support `pty: true` native tmux PTY mode (including `stdin` `commandTransport` shells), propagate `PI_JOB_ID`/`PI_JOB_DIR` and watch `<dir>/name` to keep `job.name` strictly synced with tmux window name, add `job.rename()`, and chain large finite timeouts to avoid 32-bit `setTimeout` overflow.
+  - `index.ts` + `renderers.ts`: add `pty` option to `job_start`, add `job_rename` tool, `/jobs copy` and `/jobs rename`, `belowEditor` TUI widget highlighting live tmux job counts and click-to-copy `tmux attach` command (with stale-context and secondary in-process `/btw` session guards), `agent-bus` env propagation and `pi.agent-bus:renamed` sync (capturing `PI_JOB_DIR` once per primary Pi process so grandchild commands cannot clobber parent job names), dynamic `job_watch` rename labels, and async job naming via `utility-model` (max 20 words, direct-instruction system prompt without persona framing; keeps random hex string when `utility-model` is absent or unset).
   - `justfile`, `README.md`, `tests/*`: isolated `-L` tmux testing, PTY mode, `$PI_JOB_DIR/name` sync, TUI widget, and `utility-model` integration coverage.
 - `extensions-pi/sandbox/`:
-  - `subagent.ts` + `tests/subagent.test.mjs`: accept `--agent-name` / `--agent-bus` and bounded interactive `pi` subagent launches requiring explicit `--permissions` + `--reviewer deny`.
+  - `subagent.ts` + `tests/subagent.test.mjs`: accept `--agent-name` / `--agent-bus` / `--utility-model` / `--utility-thinking` and bounded interactive `pi` subagent launches requiring explicit `--permissions` + `--reviewer deny`.
   - `permissions.ts` + `tests/permissions.test.mjs`: allow session-control tools (`job_rename`, `agent_list`, `agent_send`, `agent_rename`, `agent_kill`, `list_scheduled_tasks`, `cancel_scheduled_task`, and session-scoped non-shell `schedule_task`) under `read-only` while continuing to review/deny shell or global/cwd scheduled tasks.
+  - `sandbox.ts`, `marks.ts`, `justfile`, `tests/integration.test.mjs`, `tests/sandbox.test.mjs`: fall back to `/tmp/pi-sandbox-<uid>` when `XDG_RUNTIME_DIR`/`TMPDIR` would exceed Unix `sun_path` limits, support Pi 1.10+ `"env"` `ShellConfig.commandTransport` and `readonly` TUI render arrays, support `/usr/lib/node_modules/pi` in `justfile`, and isolate `PI_JOBS_TMUX_SOCKET` in integration tests.
 - `skills-pi/pi-subagents/`:
   - `SKILL.md`: unified on interactive `pi` subagents via `job_start(pty: true)` + `--no-session` default + `agent-bus` (`agent_send`, `agent_rename`, `agent_kill`) with 5-minute scheduled exit when a scheduler extension (`schedule_task`) is loaded.
 - `examples/config/pi.settings.json`:
   - Personal Pi settings (`~/.pi/agent/settings.json`), installed by `install.sh --pi` / `--only-pi`; never overwrite from upstream.
 - `extensions-pi/subagent-cost/`:
   - `ledger.ts`: walk up to nearest existing ancestor in `sessionPath()` and safely create missing parent session directories in `prepareDirectory()` for Pi 1.10+ lazy session directory creation.
-  - `index.ts`: replaced exact `ADAPTER_VERSIONS` check with `isSupportedPiVersion()` allowing legacy `1.0.4`/`1.1.0`/`1.2.0` and all versions `>=1.10.0`.
-  - `tests/accounting.test.mjs`: added coverage for lazy session directories and `isSupportedPiVersion()`.
+  - `index.ts`: replaced exact `ADAPTER_VERSIONS` check with `isSupportedPiVersion()` allowing legacy `1.0.4`/`1.1.0`/`1.2.0` and all versions `>=1.10.0`, and support `--no-session` child subagent spend attribution via `SessionManager`-scoped synthetic identities when `PI_SUBAGENT_PARENT_SESSION_FILE` is set.
+  - `README.md`, `tests/*`: added self-contained `tests/pi-loader.mjs`, `--no-session` child attribution coverage, `PI_JOBS_TMUX_SOCKET` isolation, and optional `rmb-cost` loading so tests run without dropped `rmb-cost`.
+- `extensions-pi/btw/`:
+  - `index.ts`: accept `readonly string[]` from Pi 1.10+ `pi.getActiveTools()`.
+- `extensions-pi/rewind/`:
+  - `index.ts` + `tests/integration.test.mjs`: guard per-`sessionId` ownership in-process so a secondary `/btw` side session sharing `mainSessionId` never runs `blobs.gc()` on the live main session's unsettled or sibling-branch file checkpoints; updated integration test for Pi 1.10+ `emitBeforeAgentStart`.
+- `extensions-pi/scratchpad/`:
+  - `tests/integration.test.mjs`: isolate `PI_JOBS_TMUX_SOCKET` and update `emitBeforeAgentStart` calls for Pi 1.10+.
+- `extensions-pi/session-time/`:
+  - `README.md` + `tests/session-time.test.mjs`: make `rmb-cost` optional so tests run standalone in USD when `rmb-cost` is dropped, and resolve `@earendil-works/pi-ai` portably.
 
 Local-only components (not from upstream; leave untouched during sync):
 - `README.md`: repository overview tailored to this personal collection (do not overwrite from upstream).

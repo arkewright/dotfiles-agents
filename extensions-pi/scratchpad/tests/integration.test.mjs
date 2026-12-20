@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -15,14 +17,21 @@ test("real Pi loader, jobs, user bash, prompt, reload, new, resume and fork", { 
 	const sdk = await import(sdkUrl.href);
 	const { buildSystemPrompt } = await import(new URL("./core/system-prompt.js", sdkUrl).href);
 	const base = mkdtempSync(join(homedir(), ".cache", "pi-scratchpad-integration-"));
+	const tmuxSocket = `pi-scratch-int-${randomBytes(4).toString("hex")}`;
 	const savedTmpdir = process.env.TMPDIR;
 	const savedCache = process.env.XDG_CACHE_HOME;
 	const savedRuntimeDir = process.env.XDG_RUNTIME_DIR;
 	const savedScratch = process.env.PI_SCRATCHPAD_DIR;
+	const savedTmuxSocket = process.env.PI_JOBS_TMUX_SOCKET;
+	const savedTmux = process.env.TMUX;
+	const savedPane = process.env.TMUX_PANE;
 	process.env.XDG_CACHE_HOME = join(base, "cache");
 	process.env.TMPDIR = base;
 	process.env.XDG_RUNTIME_DIR = join(base, "runtime");
+	process.env.PI_JOBS_TMUX_SOCKET = tmuxSocket;
 	delete process.env.PI_SCRATCHPAD_DIR;
+	delete process.env.TMUX;
+	delete process.env.TMUX_PANE;
 	const cwd = join(base, "project");
 	const agentDir = join(base, "agent");
 	mkdirSync(cwd);
@@ -46,6 +55,10 @@ test("real Pi loader, jobs, user bash, prompt, reload, new, resume and fork", { 
 	t.after(async () => {
 		try { await runtime?.dispose(); }
 		finally {
+			jobsRegistry.onExit();
+			try {
+				execFileSync("tmux", ["-L", tmuxSocket, "kill-server"], { stdio: "ignore" });
+			} catch {}
 			if (savedTmpdir === undefined) delete process.env.TMPDIR;
 			else process.env.TMPDIR = savedTmpdir;
 			if (savedCache === undefined) delete process.env.XDG_CACHE_HOME;
@@ -54,6 +67,12 @@ test("real Pi loader, jobs, user bash, prompt, reload, new, resume and fork", { 
 			else process.env.XDG_RUNTIME_DIR = savedRuntimeDir;
 			if (savedScratch === undefined) delete process.env.PI_SCRATCHPAD_DIR;
 			else process.env.PI_SCRATCHPAD_DIR = savedScratch;
+			if (savedTmuxSocket === undefined) delete process.env.PI_JOBS_TMUX_SOCKET;
+			else process.env.PI_JOBS_TMUX_SOCKET = savedTmuxSocket;
+			if (savedTmux === undefined) delete process.env.TMUX;
+			else process.env.TMUX = savedTmux;
+			if (savedPane === undefined) delete process.env.TMUX_PANE;
+			else process.env.TMUX_PANE = savedPane;
 			rmSync(base, { recursive: true, force: true });
 		}
 	});
@@ -76,7 +95,7 @@ test("real Pi loader, jobs, user bash, prompt, reload, new, resume and fork", { 
 	writeFileSync(join(first, "result.txt"), "retained");
 
 	const runner = runtime.session.extensionRunner;
-	const before = await runner.emitBeforeAgentStart("fixture", undefined, { cwd, promptGuidelines: ["Existing rule"] });
+	const before = await runner.emitBeforeAgentStart({ messageType: "user", prompt: "fixture" }, { cwd, promptGuidelines: ["Existing rule"] });
 	const prompt = buildSystemPrompt(before.systemPromptOptions);
 	assert.match(prompt, /Session scratchpad:/);
 	assert.equal(prompt.includes(JSON.stringify(first)), true);
@@ -140,7 +159,7 @@ test("real Pi loader, jobs, user bash, prompt, reload, new, resume and fork", { 
 	assert.notEqual(process.env.PI_SCRATCHPAD_DIR, first);
 	assert.equal(process.env.PI_SCRATCHPAD_DIR, join(base, "cache", "pi", "scratchpad", runtime.session.sessionManager.getSessionId()));
 	assert.equal(process.env.TMPDIR, base);
-	const newBefore = await runtime.session.extensionRunner.emitBeforeAgentStart("fixture", undefined, { cwd });
+	const newBefore = await runtime.session.extensionRunner.emitBeforeAgentStart({ messageType: "user", prompt: "fixture" }, { cwd });
 	const newPrompt = buildSystemPrompt(newBefore.systemPromptOptions);
 	assert.equal(newPrompt.includes(JSON.stringify(process.env.PI_SCRATCHPAD_DIR)), true);
 	assert.equal(newPrompt.includes(first), false);

@@ -126,7 +126,7 @@ function sideTweaks(mainSessionId: string) {
 }
 
 /** Fork the whole current branch into a private, read-only session that shares the main prefix. */
-async function createSideSession(ctx: ExtensionCommandContext, activeTools: string[]): Promise<AgentSession> {
+async function createSideSession(ctx: ExtensionCommandContext, activeTools: readonly string[]): Promise<AgentSession> {
 	const mainSessionId = ctx.sessionManager.getSessionId();
 	const branch = ctx.sessionManager.getBranch();
 	const resourceLoader = new DefaultResourceLoader({
@@ -141,7 +141,7 @@ async function createSideSession(ctx: ExtensionCommandContext, activeTools: stri
 		cwd: ctx.cwd,
 		model: ctx.model,
 		...(ctx.thinkingLevel ? { thinkingLevel: ctx.thinkingLevel } : {}),
-		tools: activeTools,
+		tools: [...activeTools],
 		// Reuse the main session id: extensions and the base prompt may embed it (e.g. the
 		// scratchpad path), and the provider cache key derives from it. A fresh id would
 		// change the system prompt and break the shared prefix.
@@ -155,7 +155,7 @@ async function createSideSession(ctx: ExtensionCommandContext, activeTools: stri
 }
 
 /** Headless path: print the answer on stdout for print / RPC modes. */
-async function runHeadless(ctx: ExtensionCommandContext, activeTools: string[], question: string): Promise<void> {
+async function runHeadless(ctx: ExtensionCommandContext, activeTools: readonly string[], question: string): Promise<void> {
 	const session = await createSideSession(ctx, activeTools);
 	try {
 		await session.prompt(question, { expandPromptTemplates: false });
@@ -351,7 +351,7 @@ class BtwView implements Component, Focusable {
 		this.transcript.invalidate();
 	}
 
-	private buildBody(contentW: number): string[] {
+	private buildBody(contentW: number): readonly string[] {
 		if (this.errorText) {
 			return wrapTextWithAnsi(this.theme.fg("error", this.errorText), contentW);
 		}
@@ -365,7 +365,7 @@ class BtwView implements Component, Focusable {
 
 async function runInteractive(
 	ctx: ExtensionCommandContext,
-	activeTools: string[],
+	activeTools: readonly string[],
 	question: string,
 	modelLabel: string,
 	hideThinkingBlock: boolean,

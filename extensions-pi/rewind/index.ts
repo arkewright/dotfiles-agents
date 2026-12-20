@@ -181,7 +181,31 @@ function notify(ctx: ExtensionCommandContext | ExtensionContext, text: string, t
 	else console.log(text);
 }
 
+interface RewindOwner {
+	id: symbol;
+	sessionManager: unknown;
+	isAlive: () => boolean;
+}
+
+function getRewindOwners(): Map<string, RewindOwner> {
+	return ((globalThis as { __piRewindOwners?: Map<string, RewindOwner> }).__piRewindOwners ??= new Map());
+}
+
+function isContextAlive(ctx: ExtensionContext | undefined): boolean {
+	if (!ctx) return false;
+	try {
+		void ctx.cwd;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 export default function rewindExtension(pi: ExtensionAPI): void {
+	const instanceId = Symbol("rewind-instance");
+	const owners = getRewindOwners();
+	let activeCtx: ExtensionContext | undefined;
+	let ownedBlobRoot: string | undefined;
 	let config = loadConfig();
 	let blobs: BlobStore | undefined;
 	let checkpoints: Checkpoint[] = [];
@@ -221,6 +245,11 @@ export default function rewindExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		if (ownedBlobRoot && owners.get(ownedBlobRoot)?.id === instanceId) {
+			owners.delete(ownedBlobRoot);
+		}
+		ownedBlobRoot = undefined;
+		activeCtx = ctx;
 		config = loadConfig();
 		open = undefined;
 		checkpoints = [];
@@ -229,7 +258,27 @@ export default function rewindExtension(pi: ExtensionAPI): void {
 		if (!config.enabled) return;
 		const sessionId = ctx.sessionManager.getSessionId();
 		if (!VALID_SESSION_ID.test(sessionId)) return;
-		blobs = new BlobStore(join(agentDir(), "rewind", sessionId));
+		const blobRoot = join(agentDir(), "rewind", sessionId);
+		const existingOwner = owners.get(blobRoot);
+		if (
+			existingOwner &&
+			existingOwner.id !== instanceId &&
+			existingOwner.sessionManager !== ctx.sessionManager
+		) {
+			if (existingOwner.isAlive()) {
+				// An in-process side session (such as /btw) shares mainSessionId on a separate
+				// SessionManager without unsettled captures or sibling branches; stay inert.
+				return;
+			}
+			owners.delete(blobRoot);
+		}
+		ownedBlobRoot = blobRoot;
+		owners.set(blobRoot, {
+			id: instanceId,
+			sessionManager: ctx.sessionManager,
+			isAlive: () => isContextAlive(activeCtx),
+		});
+		blobs = new BlobStore(blobRoot);
 		// Restore is chronological, so checkpoints are collected across branches, not just the active one.
 		for (const entry of ctx.sessionManager.getEntries()) {
 			if (entry.type !== "custom" || entry.customType !== REWIND_ENTRY_TYPE) continue;
@@ -243,6 +292,14 @@ export default function rewindExtension(pi: ExtensionAPI): void {
 		// Also reclaim blobs no surviving checkpoint references: leftovers from a run that crashed
 		// before its entry was committed. Assumes one live pi process per session id.
 		blobs.gc(referenced());
+	});
+
+	pi.on("session_shutdown", () => {
+		activeCtx = undefined;
+		if (ownedBlobRoot && owners.get(ownedBlobRoot)?.id === instanceId) {
+			owners.delete(ownedBlobRoot);
+		}
+		ownedBlobRoot = undefined;
 	});
 
 	pi.on("before_agent_start", () => {

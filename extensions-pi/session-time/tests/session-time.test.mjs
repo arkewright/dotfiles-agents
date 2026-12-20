@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { stripVTControlCharacters as plain } from "node:util";
 import { FooterComponent, InteractiveMode, initTheme, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -6,8 +7,10 @@ import { Container, Text, visibleWidth } from "@earendil-works/pi-tui";
 import sessionTime, { register, statusText } from "../index.ts";
 import { SUMMARY, insertTime } from "../presentation.ts";
 import { ENTRY_TYPE, RunTracker, formatDuration, sumEntries } from "../tracker.ts";
-import rmb from "../../rmb-cost/index.ts";
 import subagentCost from "../../subagent-cost/index.ts";
+
+const rmbUrl = new URL("../../rmb-cost/index.ts", import.meta.url);
+const rmb = existsSync(rmbUrl) ? (await import(rmbUrl.href)).default : undefined;
 
 initTheme("dark", false);
 const sdk = import.meta.resolve("@earendil-works/pi-coding-agent");
@@ -17,7 +20,7 @@ const timeFirst = process.env.TIME_LOAD_ORDER !== "cost-first";
 async function loadAll() {
 	if (timeFirst) sessionTime(noopApi);
 	subagentCost(noopApi);
-	await rmb(noopApi);
+	if (rmb) await rmb(noopApi);
 	if (!timeFirst) sessionTime(noopApi);
 }
 await loadAll();
@@ -271,7 +274,7 @@ test("real /session shows a styled Time section alongside RMB and subagent costs
 	assert.match(out, /Tools: 0 calls, 0 results\n\n Time\n Agent working: 1h 02m \(14 runs\)\n   API inference: 40m 00s \(52 requests\)\n   Tools: 20m 00s \(88 calls\)\n   Other: 2m 13s\n Current run: 42s\n   API inference: 30s \(3 requests\)\n   Tools: 10s \(2 calls\)\n   Other: 2s\n\n Tokens/);
 	assert.equal((out.match(/Time\n/g) ?? []).length, 1);
 	assert.equal(out.split("\n")[0], "Tokens");
-	assert.match(out, /Parent: ¥6.70\n Subagents: ¥13.40\n Total: ¥20.10/);
+	assert.match(out, rmb ? /Parent: ¥6.70\n Subagents: ¥13.40\n Total: ¥20.10/ : /Parent: \$1.000\n Subagents: \$2.000\n Total: \$3.000/);
 	const raw = app.chatContainer.render(160).map((line) => line.trimEnd());
 	const styleOf = (label) => raw.find((line) => plain(line).trim().startsWith(label)).replace(/^ /, "").split(label)[0];
 	assert.equal(styleOf("Time"), styleOf("Tokens"), "header reuses Pi's header style");
@@ -291,7 +294,7 @@ test("reload does not stack wrappers in either load order", async () => {
 	const out = textOf(app.chatContainer);
 	assert.equal((out.match(/Agent working/g) ?? []).length, 1);
 	assert.equal((out.match(/Subagents:/g) ?? []).length, 1);
-	assert.match(out, /Total: ¥20.10/);
+	assert.match(out, rmb ? /Total: ¥20.10/ : /Total: \$3.000/);
 });
 
 test("rendered /session fits narrow widths across themes", () => {
@@ -324,7 +327,7 @@ test("real agent loop: provider requests and parallel tools are split by wall ti
 	const { tmpdir } = await import("node:os");
 	const { join } = await import("node:path");
 	const { createAgentSession, DefaultResourceLoader, ModelRuntime, SettingsManager } = await import("@earendil-works/pi-coding-agent");
-	const { createFauxCore, fauxAssistantMessage, fauxToolCall } = await import(new URL("../../pi-ai/dist/index.js", sdk));
+	const { createFauxCore, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
 	const dir = mkdtempSync(join(tmpdir(), "session-time-e2e-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

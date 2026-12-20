@@ -41,8 +41,8 @@ runs in TUI mode; other modes persist entries without status updates.
 
 `/session` has no extension hook, so `InteractiveMode.handleSessionCommand` is
 wrapped with the same reload-safe dispatch as [subagent-cost](../subagent-cost),
-exposing `Symbol.for("pi.cost.base-method")` so [rmb-cost](../rmb-cost) still finds
-its own wrapper. The section is inserted before `Tokens` and reuses Pi's header
+exposing `Symbol.for("pi.cost.base-method")` so optional cost-formatter extensions
+still find their own wrappers. The section is inserted before `Tokens` and reuses Pi's header
 and label styles. Upstream renderer changes may require an update.
 
 ## Tests
@@ -51,10 +51,10 @@ With `PI_SDK_PATH` pointing to an installed Pi's `dist/index.js` (Node 22.19+),
 from `extensions-pi/`:
 
 ```sh
-JITI_FS_CACHE=false node --import ./rmb-cost/tests/pi-loader.mjs \
+JITI_FS_CACHE=false node --import ./subagent-cost/tests/pi-loader.mjs \
   --test session-time/tests/*.test.mjs
 TIME_LOAD_ORDER=cost-first JITI_FS_CACHE=false node \
-  --import ./rmb-cost/tests/pi-loader.mjs --test session-time/tests/*.test.mjs
+  --import ./subagent-cost/tests/pi-loader.mjs --test session-time/tests/*.test.mjs
 ```
 
 Tests use a fake clock, real `SessionManager` and the real `/session` renderer

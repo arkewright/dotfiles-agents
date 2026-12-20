@@ -420,7 +420,7 @@ test("real pi runtime: a user prompt produces a checkpoint anchored to that user
 	assert.ok(runner.getShortcuts({}).has("ctrl+alt+r"), "ctrl+alt+r is registered in the real runtime");
 
 	const userEntry = runtime.session.sessionManager.appendMessage({ role: "user", content: "edit a.txt", timestamp: Date.now() });
-	await runner.emitBeforeAgentStart("edit a.txt", undefined, { cwd });
+	await runner.emitBeforeAgentStart({ messageType: "user", prompt: "edit a.txt" }, { cwd });
 	await runner.emit({ type: "turn_start", turnIndex: 0, timestamp: Date.now() });
 
 	writeFileSync(join(cwd, "a.txt"), "initial");
@@ -431,6 +431,34 @@ test("real pi runtime: a user prompt produces a checkpoint anchored to that user
 		input: { path: "a.txt", edits: [{ oldText: "initial", newText: "modified" }] },
 	});
 	writeFileSync(join(cwd, "a.txt"), "modified");
+
+	// Regression: an in-process /btw side session sharing sessionId while captures are unsettled in memory
+	// must NOT garbage-collect the main session's in-flight pre-image blobs!
+	const sideLoader = new sdk.DefaultResourceLoader({
+		cwd,
+		agentDir,
+		noExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+		additionalExtensionPaths: [fileURLToPath(new URL("../index.ts", import.meta.url))],
+	});
+	await sideLoader.reload();
+	const sideSession = (
+		await sdk.createAgentSession({
+			cwd,
+			agentDir,
+			resourceLoader: sideLoader,
+			sessionManager: sdk.SessionManager.inMemory(
+				cwd,
+				{ id: runtime.session.sessionManager.getSessionId() },
+				runtime.session.sessionManager.getBranch(),
+			),
+		})
+	).session;
+	await sideSession.bindExtensions({ mode: "print" });
+	sideSession.dispose();
 
 	const boundary = await runner.emitBoundary({ type: "agent_before_settle", outcome: "completed" }, () => ({
 		contextEntries: [],
@@ -444,6 +472,8 @@ test("real pi runtime: a user prompt produces a checkpoint anchored to that user
 	assert.equal(boundary.entries[0].customType, "rewind");
 	assert.equal(boundary.entries[0].data.entryId, userEntry);
 	assert.deepEqual(boundary.entries[0].data.files.map((file) => file.path), ["a.txt"]);
+	const blobHash = boundary.entries[0].data.files[0].hash;
+	assert.equal(existsSync(join(agentDir, "rewind", runtime.session.sessionManager.getSessionId(), "blobs", blobHash)), true, "pre-image blob survived /btw side session");
 });
 
 test("an aborted run still persists its captures at agent_settled", async (t) => {
