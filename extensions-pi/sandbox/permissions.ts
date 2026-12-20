@@ -34,7 +34,9 @@ export interface Allowance {
 
 /** Reads and session-control tools without unrestricted filesystem or network access. */
 const READ_ONLY_TOOLS = new Set([
-	"read", "grep", "find", "ls", "job_watch", "job_stop",
+	"read", "grep", "find", "ls", "job_watch", "job_stop", "job_rename",
+	"agent_list", "agent_send", "agent_rename", "agent_kill",
+	"list_scheduled_tasks", "cancel_scheduled_task",
 	"enter_plan_mode", "ask_question", "exit_plan_mode",
 ]);
 /** Tools whose `sandbox` input is the declaration to check. */
@@ -277,6 +279,13 @@ function toolExcess(wanted: Allowance["tools"], allowed: Allowance["tools"]): st
 /** Decide whether `call` fits `allowance`, and what review would have to approve if not. */
 export function assessCall(allowance: Allowance, call: ToolCall): Assessment {
 	if (READ_ONLY_TOOLS.has(call.toolName) || allowance.policy.skip) return { kind: "allow" };
+	if (call.toolName === "schedule_task") {
+		const action = call.input.action;
+		const scope = call.input.scope;
+		const safeAction = action === undefined || action === "prompt" || action === "notify" || action === "message";
+		const safeScope = scope === undefined || scope === "session";
+		if (safeAction && safeScope) return { kind: "allow" };
+	}
 	if (SANDBOXED_TOOLS.has(call.toolName)) return sandboxedAssessment(allowance, call);
 	if (FILE_WRITE_TOOLS.has(call.toolName)) {
 		const raw = call.input.path;

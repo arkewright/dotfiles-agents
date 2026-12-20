@@ -97,7 +97,20 @@ test("excessGrants lists every grant beyond the allowance", () => {
 
 test("assessCall: read tools and fitting declarations run; the rest needs review with an always grant", () => {
 	const readOnly = presetAllowance("read-only", cwd, home);
-	for (const tool of ["read", "grep", "find", "ls", "job_watch", "job_stop"]) assert.deepEqual(assess(readOnly, tool, {}), { kind: "allow" });
+	for (const tool of [
+		"read", "grep", "find", "ls", "job_watch", "job_stop", "job_rename",
+		"agent_list", "agent_send", "agent_rename", "agent_kill",
+		"list_scheduled_tasks", "cancel_scheduled_task",
+	]) {
+		assert.deepEqual(assess(readOnly, tool, {}), { kind: "allow" });
+	}
+	// Session-scoped non-shell scheduled tasks (e.g. subagent 5m self-exit prompt) are allowed
+	// under read-only; shell or cross-session scheduled tasks still require review.
+	assert.deepEqual(assess(readOnly, "schedule_task", { action: "prompt", schedule: "5m", prompt: "call agent_kill" }), { kind: "allow" });
+	assert.deepEqual(assess(readOnly, "schedule_task", { action: "notify", schedule: "5m", message: "hi", scope: "session" }), { kind: "allow" });
+	assert.equal(assess(readOnly, "schedule_task", { action: "shell", schedule: "5m", command: "id" }).kind, "review");
+	assert.equal(assess(readOnly, "schedule_task", { action: "prompt", schedule: "5m", prompt: "hi", scope: "global" }).kind, "review");
+	assert.equal(assess(readOnly, "schedule_task", { action: "prompt", schedule: "5m", prompt: "hi", scope: "cwd" }).kind, "review");
 	assert.deepEqual(assess(readOnly, "bash", { command: "git log", sandbox: null, timeout: null }), { kind: "allow" });
 	assert.deepEqual(assess(readOnly, "job_start", { command: "make", sandbox: {} }), { kind: "allow" });
 
