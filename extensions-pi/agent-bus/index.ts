@@ -53,10 +53,15 @@ export interface AgentBusProvider {
 
 export type AgentBusProviderReply = (provider: AgentBusProvider) => void;
 
+interface BusOwner {
+	id: symbol;
+	isAlive: () => boolean;
+}
+
 interface GlobalBusState {
 	client: AgentBusClient | undefined;
 	deliver: (mail: MailMessage) => void;
-	owner: symbol | undefined;
+	owner: BusOwner | undefined;
 	exitHookInstalled: boolean;
 }
 
@@ -138,6 +143,16 @@ function readFlagString(pi: ExtensionAPI, flagName: string, envName: string): st
 	return undefined;
 }
 
+function isContextAlive(ctx: ExtensionContext | undefined): boolean {
+	if (!ctx) return false;
+	try {
+		void ctx.mode;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 export default function agentBusExtension(pi: ExtensionAPI): void {
 	pi.registerFlag(AGENT_BUS_FLAG, {
 		description: `Agent bus room name (default "${DEFAULT_BUS_NAME}", env ${AGENT_BUS_ENV})`,
@@ -154,8 +169,16 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	let running = false;
 	let compacting = false;
 
+	const hasOtherLiveOwner = (): boolean => {
+		const current = globalState.owner;
+		if (!current || current.id === instanceId) return false;
+		if (current.isAlive()) return true;
+		globalState.owner = undefined;
+		return false;
+	};
+
 	/** True when an in-process side session (e.g. /btw) loaded extensions while the main session is active. */
-	const isSecondary = (): boolean => globalState.owner !== undefined && globalState.owner !== instanceId;
+	const isSecondary = (): boolean => hasOtherLiveOwner();
 
 	const defaultDeliver = (mail: MailMessage) => {
 		pi.sendMessage(
@@ -168,7 +191,7 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 			{ triggerTurn: true, deliverAs: "steer" },
 		);
 	};
-	if (globalState.owner === undefined) {
+	if (!hasOtherLiveOwner()) {
 		globalState.deliver = defaultDeliver;
 	}
 
@@ -271,9 +294,9 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		if (isSecondary()) return;
-		globalState.owner = instanceId;
-		globalState.deliver = defaultDeliver;
 		activeCtx = ctx;
+		globalState.owner = { id: instanceId, isAlive: () => isContextAlive(activeCtx) };
+		globalState.deliver = defaultDeliver;
 		running = false;
 		compacting = false;
 		const client = ensureClient(ctx);
@@ -371,7 +394,7 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", (event) => {
 		if (isSecondary()) return;
 		activeCtx = undefined;
-		if (globalState.owner === instanceId) globalState.owner = undefined;
+		if (globalState.owner?.id === instanceId) globalState.owner = undefined;
 		const client = globalState.client;
 		if (!client || client.closed) return;
 		if (event.reason === "quit") {

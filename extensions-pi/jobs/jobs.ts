@@ -215,6 +215,11 @@ export function detectCurrentTmuxSession(socket = tmuxSocketName()): string | un
 	return name && name.length > 0 ? name : undefined;
 }
 
+export interface RegistryOwner {
+	id: symbol;
+	isAlive: () => boolean;
+}
+
 interface Registry {
 	jobs: Map<string, Job>;
 	files: Set<string>;
@@ -222,9 +227,15 @@ interface Registry {
 	tmux: TmuxSessionInfo | undefined;
 	tmuxWindows: Set<string>;
 	tmuxQueue: Promise<unknown>;
-	/** Delivery used for completion and watch notifications; replaced on every extension load. */
+	/** Active primary session owner so secondary in-process sessions (e.g. /btw) never hijack callbacks. */
+	owner: RegistryOwner | undefined;
+	/** Active `job_watch` count preserved across `/reload`. */
+	activeWatchers: number;
+	/** Parent job dir captured on child Pi startup so grandchild commands do not inherit `PI_JOB_DIR`. */
+	parentJobDir: string | undefined;
+	/** Delivery used for completion and watch notifications; replaced on primary extension load. */
 	notify: (text: string) => void;
-	/** UI refresh hook fired when job count, status, or names change; replaced on every load. */
+	/** UI refresh hook fired when job count, status, or names change; replaced on primary load. */
 	onChange: () => void;
 	onExit: () => void;
 }
@@ -237,6 +248,9 @@ export const registry: Registry = ((globalThis as { __piJobs?: Registry }).__piJ
 		tmux: undefined,
 		tmuxWindows: new Set(),
 		tmuxQueue: Promise.resolve(),
+		owner: undefined,
+		activeWatchers: 0,
+		parentJobDir: undefined,
 		notify: () => {},
 		onChange: () => {},
 		onExit: () => {},
@@ -252,6 +266,7 @@ export const registry: Registry = ((globalThis as { __piJobs?: Registry }).__piJ
 // Backfill fields if an older load created globalThis.__piJobs before /reload.
 registry.tmuxWindows ??= new Set();
 registry.tmuxQueue ??= Promise.resolve();
+registry.activeWatchers ??= 0;
 registry.onChange ??= () => {};
 
 registry.onExit = () => {
@@ -355,14 +370,13 @@ async function openTmuxWindow(options: {
 	return enqueueTmux(async () => {
 		const session = await resolveTmuxTarget();
 		const runnerArgs = [process.execPath, RUNNER_PATH, options.endpoint];
-		let windowId: string;
-		try {
-			windowId = await runTmux(
+		const tryNewWindow = (targetSessionName: string) =>
+			runTmux(
 				[
 					"new-window",
 					"-d",
 					"-t",
-					`=${session.sessionName}:`,
+					`=${targetSessionName}:`,
 					"-n",
 					options.windowName,
 					"-c",
@@ -375,31 +389,43 @@ async function openTmuxWindow(options: {
 				],
 				session.socket,
 			);
+
+		let windowId: string;
+		try {
+			windowId = await tryNewWindow(session.sessionName);
 		} catch (newWindowError) {
 			if ((newWindowError as NodeJS.ErrnoException).code === "ENOENT") {
 				throw new Error("tmux is required to run background jobs, but `tmux` was not found in PATH.");
 			}
-			// Session does not exist yet (or was closed externally); create it lazily now.
-			windowId = await runTmux(
-				[
-					"new-session",
-					"-d",
-					"-s",
-					session.sessionName,
-					"-n",
-					options.windowName,
-					"-c",
-					options.cwd,
-					"-P",
-					"-F",
-					"#{window_id}",
-					"--",
-					...runnerArgs,
-				],
-				session.socket,
-			);
-			// If we had to create the session ourselves, we own tearing it down on exit.
-			if (!session.inCurrentTmux) session.owned = true;
+			// If Pi runs inside tmux and the user renamed their current session, follow the rename first.
+			const refreshedCurrent = session.inCurrentTmux ? detectCurrentTmuxSession(session.socket) : undefined;
+			if (refreshedCurrent && refreshedCurrent !== session.sessionName) {
+				session.sessionName = refreshedCurrent;
+				windowId = await tryNewWindow(session.sessionName);
+			} else {
+				// Session does not exist yet (or was closed externally); create it lazily now.
+				windowId = await runTmux(
+					[
+						"new-session",
+						"-d",
+						"-s",
+						session.sessionName,
+						"-n",
+						options.windowName,
+						"-c",
+						options.cwd,
+						"-P",
+						"-F",
+						"#{window_id}",
+						"--",
+						...runnerArgs,
+					],
+					session.socket,
+				);
+				// We created a fresh detached session ourselves, so we own tearing it down on exit.
+				session.inCurrentTmux = false;
+				session.owned = true;
+			}
 		}
 
 		// Configure per-window options only (never mutate the user's whole tmux session).
@@ -407,6 +433,7 @@ async function openTmuxWindow(options: {
 			["automatic-rename", "off"],
 			["allow-rename", "off"],
 			["allow-set-title", "off"],
+			["remain-on-exit", "off"],
 		] as const) {
 			await runTmux(["set-window-option", "-t", windowId, opt, val], session.socket).catch(() => {});
 		}
@@ -531,6 +558,10 @@ async function startControlServer(dir: string): Promise<ControlServerHandle> {
 
 				socket.on("data", (chunk) => {
 					buffer += chunk.toString("utf8");
+					if (!authed && buffer.length > 4096) {
+						socket.destroy();
+						return;
+					}
 					for (;;) {
 						const nl = buffer.indexOf("\n");
 						if (nl < 0) break;

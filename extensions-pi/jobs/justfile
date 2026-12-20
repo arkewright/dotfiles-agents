@@ -12,15 +12,18 @@ link:
     if [ -f "$HOME/.pi/agent/install/current-version" ]; then
         version="$(cat "$HOME/.pi/agent/install/current-version")"
         modules="$HOME/.pi/agent/install/releases/$version/node_modules"
-        ln -s "$modules/@earendil-works/pi-coding-agent" node_modules/@earendil-works/pi-coding-agent
-        ln -s "$modules/@earendil-works/pi-tui" node_modules/@earendil-works/pi-tui
+        for pkg in pi-coding-agent pi-agent-core pi-tui pi-ai; do
+            ln -s "$modules/@earendil-works/$pkg" "node_modules/@earendil-works/$pkg"
+        done
         ln -s "$modules/typebox" node_modules/typebox
         ln -s "$modules/@types/node" node_modules/@types/node
         echo "linked node_modules -> $modules"
     elif [ -d "/usr/lib/node_modules/pi/packages" ]; then
         pi_root="/usr/lib/node_modules/pi"
         ln -s "$pi_root/packages/coding-agent" node_modules/@earendil-works/pi-coding-agent
+        ln -s "$pi_root/packages/agent" node_modules/@earendil-works/pi-agent-core
         ln -s "$pi_root/packages/tui" node_modules/@earendil-works/pi-tui
+        ln -s "$pi_root/packages/ai" node_modules/@earendil-works/pi-ai
         ln -s "$pi_root/node_modules/typebox" node_modules/typebox
         ln -s "$pi_root/node_modules/@types/node" node_modules/@types/node
         echo "linked node_modules -> $pi_root"
@@ -47,4 +50,4 @@ test:
     if [ -z "$sdk" ] && [ -f "/usr/lib/node_modules/pi/packages/coding-agent/dist/index.js" ]; then
         sdk="/usr/lib/node_modules/pi/packages/coding-agent/dist/index.js"
     fi
-    PI_SDK_PATH="$sdk" node --test tests/jobs.test.mjs tests/integration.test.mjs
+    PI_SDK_PATH="$sdk" node --test tests/*.test.mjs

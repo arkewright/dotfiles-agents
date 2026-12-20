@@ -92,9 +92,15 @@ function sameStamp(a: FileStamp | undefined, b: FileStamp): boolean {
 }
 
 function notify(ctx: ExtensionContext | undefined, message: string, level: "info" | "warning" | "error"): void {
-	if (ctx?.hasUI) {
-		ctx.ui.notify(message, level);
-	} else if (level === "info") {
+	try {
+		if (ctx?.hasUI) {
+			ctx.ui.notify(message, level);
+			return;
+		}
+	} catch {
+		// Stale context after reload, session replacement, or disposal.
+	}
+	if (level === "info") {
 		console.log(message);
 	} else {
 		console.error(message);
@@ -307,7 +313,14 @@ export default function utilityModelExtension(pi: ExtensionAPI): void {
 			const trimmedStart = prefix.trimStart();
 			const endsWithSpace = /\s$/.test(prefix);
 			const tokens = trimmedStart ? trimmedStart.split(/\s+/) : [];
-			const models = activeCtx?.modelRegistry.getAvailable() ?? [];
+			let models: readonly Model<Api>[] = [];
+			if (activeCtx) {
+				try {
+					models = activeCtx.modelRegistry.getAvailable();
+				} catch {
+					activeCtx = undefined;
+				}
+			}
 
 			if (tokens.length === 0 || (tokens.length === 1 && !endsWithSpace)) {
 				const q = (tokens[0] ?? "").toLowerCase();

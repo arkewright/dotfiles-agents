@@ -155,8 +155,7 @@ function findAgentBus(pi: ExtensionAPI): AgentBusProviderLite | undefined {
 	return found;
 }
 
-function syncCurrentJobNameFile(name: string): void {
-	const jobDir = process.env.PI_JOB_DIR?.trim();
+function syncCurrentJobNameFile(name: string, jobDir = registry.parentJobDir ?? process.env.PI_JOB_DIR?.trim()): void {
 	if (!jobDir) return;
 	const sanitized = sanitizeJobName(name);
 	if (!sanitized) return;
@@ -166,8 +165,6 @@ function syncCurrentJobNameFile(name: string): void {
 		// Parent job dir may be read-only or already removed.
 	}
 }
-
-let activeWatchers = 0;
 
 function guideline(root: string): string {
 	return (
@@ -270,6 +267,9 @@ function heartbeatMessage(due: Job[], running: Job[], now: number): string {
 /** Session environment for a job, matching what the bash tool injects (so `$PI_SESSION_ID` etc. work). */
 function sessionEnv(pi: ExtensionAPI, ctx: ExtensionToolContext): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...process.env };
+	delete env.PI_PROVIDER;
+	delete env.PI_MODEL;
+	delete env.PI_REASONING_LEVEL;
 	env.PI_SESSION_ID = ctx.sessionManager.getSessionId();
 	const sessionFile = ctx.sessionManager.getSessionFile();
 	if (sessionFile) {
@@ -373,7 +373,7 @@ function maybeAutoNameJob(pi: ExtensionAPI, job: Job, ctx: ExtensionToolContext)
 
 /** Tail a running job's log and deliver matching lines, with batching and flood protection. */
 function watchJob(job: Job, pattern: RegExp | undefined, timeoutSeconds: number): void {
-	const tag = `[${label(job)}]`;
+	const tag = () => `[${label(job)}]`;
 	const seed = readTailSeed(job.stdoutPath, WATCH_SEED_LINES);
 	let partial = seed.partial;
 	let pending: string[] = [];
@@ -392,11 +392,15 @@ function watchJob(job: Job, pattern: RegExp | undefined, timeoutSeconds: number)
 			if (!pattern || pattern.test(partial)) pending.push(partial);
 			partial = "";
 		}
-		const batch = flooded ? undefined : pending.slice(0, MAX_LINES_PER_EVENT).join("\n");
+		const shown = flooded ? [] : pending.slice(0, MAX_LINES_PER_EVENT);
+		const extra = flooded ? 0 : pending.length - shown.length;
+		const batch = shown.length > 0
+			? `${shown.join("\n")}${extra > 0 ? `\n(+${extra} more lines in ${job.stdoutPath})` : ""}`
+			: undefined;
 		pending = [];
-		activeWatchers--;
+		registry.activeWatchers = Math.max(0, registry.activeWatchers - 1);
 		job.watchers--;
-		deliver(`${tag} ${reason}${batch ? `\n${batch}` : ""}`);
+		deliver(`${tag()} ${reason}${batch ? `\n${batch}` : ""}`);
 	};
 
 	const flush = () => {
@@ -413,14 +417,14 @@ function watchJob(job: Job, pattern: RegExp | undefined, timeoutSeconds: number)
 			stop(`stopped: more than ${FLOOD_EVENTS} notifications in ${FLOOD_WINDOW_MS / 1000}s`);
 			return;
 		}
-		deliver(`${tag}\n${shown.join("\n")}${extra > 0 ? `\n(+${extra} more lines in ${job.stdoutPath})` : ""}`);
+		deliver(`${tag()}\n${shown.join("\n")}${extra > 0 ? `\n(+${extra} more lines in ${job.stdoutPath})` : ""}`);
 	};
 
 	const onData = (data: Buffer) => {
 		const lines = (partial + data.toString("utf8")).split("\n");
 		partial = lines.pop() ?? "";
 		for (const line of lines) if (!pattern || pattern.test(line)) pending.push(line);
-		if (pending.length > 0 && !batchTimer && !flooded) batchTimer = setTimeout(flush, BATCH_MS);
+		if (pending.length > 0 && !batchTimer && !flooded && !stopped) batchTimer = setTimeout(flush, BATCH_MS);
 	};
 
 	const tail = tailFile(job.stdoutPath, onData, POLL_MS, seed.offset);
@@ -432,10 +436,32 @@ function watchJob(job: Job, pattern: RegExp | undefined, timeoutSeconds: number)
 	void job.done.then((status) => stop(`${describeStatus(status)}${status.timedOut ? " (timed out)" : ""}`));
 }
 
+function isContextAlive(ctx: ExtensionContext | undefined): boolean {
+	if (!ctx) return false;
+	try {
+		void ctx.mode;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 export default function jobsExtension(pi: ExtensionAPI): void {
+	const instanceId = Symbol("jobs-instance");
 	let uiCtx: ExtensionContext | undefined;
 	let widgetMounted = false;
 	let widgetTui: TUI | undefined;
+
+	const hasOtherLiveOwner = (): boolean => {
+		const current = registry.owner;
+		if (!current || current.id === instanceId) return false;
+		if (current.isAlive()) return true;
+		registry.owner = undefined;
+		return false;
+	};
+
+	/** True when an in-process side session (e.g. /btw) loaded extensions while the main session is active. */
+	const isSecondary = (): boolean => hasOtherLiveOwner();
 
 	const getWidgetSnapshot = (): TmuxJobsWidgetSnapshot | undefined => {
 		const jobs = listJobs();
@@ -490,12 +516,16 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 		}
 	};
 
-	registry.notify = (text) => {
+	const defaultNotify = (text: string) => {
 		pi.sendMessage({ customType: "job", content: text, display: true }, { triggerTurn: true, deliverAs: "steer" });
 	};
-	registry.onChange = () => {
+	const defaultOnChange = () => {
 		syncTmuxWidget();
 	};
+	if (!hasOtherLiveOwner()) {
+		registry.notify = defaultNotify;
+		registry.onChange = defaultOnChange;
+	}
 
 	pi.registerMessageRenderer("job", createJobMessageRenderer());
 
@@ -663,18 +693,32 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 	// Keep this child Pi's parent job/tmux name strictly synced with its agent-bus name when
 	// launched under `jobs` (PI_JOB_DIR is set by the parent's `startJob`).
 	pi.events?.on(AGENT_BUS_RENAMED_CHANNEL, (event: unknown) => {
+		if (isSecondary()) return;
 		const next = (event as { newName?: unknown } | undefined)?.newName;
 		if (typeof next === "string") syncCurrentJobNameFile(next);
 	});
 
 	registerJobStart(undefined);
 	pi.on("session_start", (_event, ctx) => {
-		uiCtx = ctx;
-		widgetMounted = false;
-		widgetTui = undefined;
 		const sandbox = findSandbox(pi);
 		if (sandbox) registerJobStart(sandbox);
-		if (process.env.PI_JOB_DIR) {
+		if (isSecondary()) return;
+		uiCtx = ctx;
+		registry.owner = { id: instanceId, isAlive: () => isContextAlive(uiCtx) };
+		registry.notify = defaultNotify;
+		registry.onChange = defaultOnChange;
+		widgetMounted = false;
+		widgetTui = undefined;
+		if (process.env.PI_JOB_DIR?.trim()) {
+			registry.parentJobDir ??= process.env.PI_JOB_DIR.trim();
+			// Strip inherited job env vars so grandchild bash/test commands do not clobber our job name.
+			delete process.env.PI_JOB_DIR;
+			delete process.env.PI_JOB_ID;
+		}
+		const explicitAgentName = Boolean(
+			(typeof pi.getFlag === "function" && pi.getFlag("agent-name")) || process.env.PI_AGENT_NAME?.trim(),
+		);
+		if (registry.parentJobDir && (ctx.mode === "tui" || explicitAgentName)) {
 			const bus = findAgentBus(pi);
 			if (bus) {
 				try {
@@ -692,6 +736,8 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 		syncTmuxWidget(ctx);
 	});
 	pi.on("session_shutdown", () => {
+		if (isSecondary()) return;
+		if (registry.owner?.id === instanceId) registry.owner = undefined;
 		uiCtx = undefined;
 		widgetMounted = false;
 		widgetTui = undefined;
@@ -784,14 +830,14 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 					throw new Error(`Invalid pattern: ${error instanceof Error ? error.message : String(error)}`);
 				}
 			}
-			if (activeWatchers >= MAX_WATCHERS) throw new Error(`Too many active job watches (max ${MAX_WATCHERS}).`);
+			if (registry.activeWatchers >= MAX_WATCHERS) throw new Error(`Too many active job watches (max ${MAX_WATCHERS}).`);
 			const seconds = watchTimeoutSeconds(params.timeout);
-			activeWatchers++;
+			registry.activeWatchers++;
 			job.watchers++;
 			try {
 				watchJob(job, pattern, seconds);
 			} catch (error) {
-				activeWatchers--;
+				registry.activeWatchers = Math.max(0, registry.activeWatchers - 1);
 				job.watchers--;
 				throw error;
 			}

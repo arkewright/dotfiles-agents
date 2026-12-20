@@ -144,18 +144,27 @@ test("reuses the current tmux session without creating a new session when alread
 		assert.equal(getTmuxSession()?.inCurrentTmux, true);
 		assert.equal(getTmuxSession()?.owned, false);
 
-		// Still only ONE session in tmux (no new session was created).
+		// If the user renames their current tmux session mid-flight, new jobs follow the renamed session.
+		tmuxOut(["rename-session", "-t", "=user-session", "renamed-user-session"], nestedSocket);
+		const job2 = await start("sleep 30", { name: "after-session-rename" });
+		job2.detach();
+		assert.equal(job2.tmuxSession, "renamed-user-session");
+		assert.equal(getTmuxSession()?.inCurrentTmux, true);
+		assert.equal(getTmuxSession()?.owned, false);
+
+		// Still only ONE session in tmux (no ghost session was created).
 		const sessions = tmuxOut(["list-sessions", "-F", "#{session_name}"], nestedSocket).split("\n");
-		assert.deepEqual(sessions, ["user-session"]);
+		assert.deepEqual(sessions, ["renamed-user-session"]);
 		assert.equal(tmuxOut(["display-message", "-p", "-t", job.tmuxWindowId, "#{window_name}"], nestedSocket), "in-existing");
 
-		// Simulate Pi exit: removes the job window, but MUST NOT kill the user's pre-existing tmux session!
+		// Simulate Pi exit: removes the job windows, but MUST NOT kill the user's pre-existing tmux session!
 		registry.onExit();
 		await job.done;
+		await job2.done;
 		const sessionsAfter = tmuxOut(["list-sessions", "-F", "#{session_name}"], nestedSocket).split("\n");
-		assert.deepEqual(sessionsAfter, ["user-session"], "pre-existing user tmux session survives Pi exit");
-		const windowsAfter = tmuxOut(["list-windows", "-t", "=user-session", "-F", "#{window_name}"], nestedSocket).split("\n");
-		assert.deepEqual(windowsAfter, ["shell"], "only job window removed on exit");
+		assert.deepEqual(sessionsAfter, ["renamed-user-session"], "pre-existing user tmux session survives Pi exit");
+		const windowsAfter = tmuxOut(["list-windows", "-t", "=renamed-user-session", "-F", "#{window_name}"], nestedSocket).split("\n");
+		assert.deepEqual(windowsAfter, ["shell"], "only job windows removed on exit");
 	} finally {
 		registry.tmux = savedTmuxState;
 		registry.tmuxWindows.clear();
@@ -214,6 +223,36 @@ test("pty mode gives child the tmux pane native PTY and syncs external $PI_JOB_D
 			job.kill();
 			await job.done;
 		}
+	}
+});
+
+test("pty mode supports stdin commandTransport shells and closes finished windows even with global remain-on-exit on", async () => {
+	const marker = join(base, "pty-stdin-transport.txt");
+	const keeper = await start("sleep 30", { name: "keeper" });
+	keeper.detach();
+	try {
+		tmuxOut(["set-option", "-g", "remain-on-exit", "on"]);
+		const job = await startJob({
+			command: `printf 'ok-pty-stdin' > ${JSON.stringify(marker)}`,
+			cwd: base,
+			shell: { shell: "/bin/sh", args: ["-s"], commandTransport: "stdin" },
+			name: "pty-stdin",
+			pty: true,
+		});
+		job.detach();
+		const status = await job.done;
+		assert.equal(status.code, 0);
+		assert.equal(readFileSync(marker, "utf8"), "ok-pty-stdin");
+		await waitFor(() => {
+			const windows = tmuxOut(["list-windows", "-t", `=${job.tmuxSession}`, "-F", "#{window_id}"]).split("\n");
+			return !windows.includes(job.tmuxWindowId);
+		});
+	} finally {
+		try {
+			tmuxOut(["set-option", "-g", "remain-on-exit", "off"]);
+		} catch {}
+		keeper.kill();
+		await keeper.done;
 	}
 });
 

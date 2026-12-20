@@ -307,15 +307,16 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 	await stuckJob.done;
 	await new Promise((resolve) => setTimeout(resolve, 50));
 
-	// A watched job notifies exactly once.
+	// A watched job notifies once and reflects subsequent job_rename in its notification header.
 	notified.length = 0;
-	const watchedJob = await call("job_start", "s4", { command: "sleep 0.2; printf 'done\\n'", name: "watched" });
+	const watchedJob = await call("job_start", "s4", { command: "sleep 0.25; printf 'done\\n'", name: "watched" });
 	await call("job_watch", "s5", { id: watchedJob.details.id, timeout: 5 });
+	await call("job_rename", "s5r", { id: watchedJob.details.id, name: "watched-renamed" });
 	await waitFor(() => existsSync(join(watchedJob.details.dir, "status")));
 	await waitFor(() => notified.length >= 1);
 	await new Promise((resolve) => setTimeout(resolve, 120));
 	assert.equal(notified.length, 1, `expected one notification, got ${notified.length}: ${notified.join(" | ")}`);
-	assert.match(notified[0], /watched/);
+	assert.match(notified[0], /watched-renamed/);
 
 	// Replay: output produced before the watch attached is still delivered.
 	notified.length = 0;
@@ -503,6 +504,39 @@ test("jobs TUI widget mounts, highlights live tmux count + attach command, and /
 	assert.ok(renderRequests > beforeRenders);
 	const renderedDone = entry.component.render(160).map(stripVTControlCharacters).join("\n");
 	assert.match(renderedDone, /tmux jobs: 0 running · 1 done/);
+
+	// Regression: an in-process secondary AgentSession (e.g. /btw) loading jobs must NOT hijack
+	// registry.notify or registry.onChange away from the primary TUI session.
+	const mainNotifications = [];
+	registry.notify = (text) => mainNotifications.push(text);
+	const sideLoader = new sdk.DefaultResourceLoader({
+		cwd,
+		agentDir,
+		noExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+		additionalExtensionPaths: [new URL("../index.ts", import.meta.url).pathname],
+	});
+	await sideLoader.reload();
+	const sideSession = (
+		await sdk.createAgentSession({
+			cwd,
+			agentDir,
+			resourceLoader: sideLoader,
+			sessionManager: sdk.SessionManager.inMemory(cwd, { id: session.sessionManager.getSessionId() }),
+		})
+	).session;
+	await sideSession.bindExtensions({ mode: "print" });
+	sideSession.dispose();
+
+	const rendersBeforeAfterSide = renderRequests;
+	const postSide = await session.getToolDefinition("job_start").execute("t3", { command: "printf 'still-notifies\\n'", name: "post-btw" }, undefined, undefined, ctx);
+	await waitFor(() => mainNotifications.some((m) => /post-btw/.test(m)));
+	assert.ok(renderRequests > rendersBeforeAfterSide, "primary TUI widget still receives onChange after /btw dispose");
+	await getJob(postSide.details.id).done;
+
 	entry.component.dispose?.();
 
 	// Regression: job settlement after session disposal (stale ctx.mode getter) must not throw.

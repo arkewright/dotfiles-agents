@@ -180,8 +180,13 @@ async function main() {
 	}
 
 	const commandFromStdin = !isPty && spec.shell.commandTransport === "stdin";
-	const commandFromEnv = spec.shell.commandTransport === "env";
-	const args = commandFromStdin || commandFromEnv ? spec.shell.args : [...spec.shell.args, spec.command];
+	const ptyFromStdin = isPty && spec.shell.commandTransport === "stdin";
+	const commandFromEnv = spec.shell.commandTransport === "env" || ptyFromStdin;
+	const args = ptyFromStdin
+		? ['-c', ': "${PI_BASH_COMMAND?}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"']
+		: commandFromStdin || commandFromEnv
+			? spec.shell.args
+			: [...spec.shell.args, spec.command];
 	const childEnv = commandFromEnv ? { ...spec.env, PI_BASH_COMMAND: spec.command } : spec.env;
 	// In PTY mode the child shares the tmux pane's controlling TTY and process group (runner is the
 	// pane's session/group leader), so interactive TUI apps like `pi` receive a real TTY and SIGWINCH.

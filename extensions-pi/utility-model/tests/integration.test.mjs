@@ -243,5 +243,16 @@ test("utility-model extension through the real pi loader", { skip: !sdkPath }, a
 	);
 	assert.deepEqual(provider.getConfig(), {});
 
+	// 10. Regression: warning emission with a stale/disposed ctx must not throw.
+	writeFileSync(configPath, JSON.stringify({ model: "testprov/fast-mini" }));
+	const staleCtx = {
+		get hasUI() {
+			throw new Error("This extension ctx is stale after session replacement or reload.");
+		},
+		modelRegistry: { getAvailable: () => [] },
+	};
+	assert.doesNotThrow(() => provider.resolve(staleCtx));
+	writeFileSync(configPath, "{}\n");
+
 	assert.deepEqual(errors, []);
 });
