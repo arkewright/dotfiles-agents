@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { stripVTControlCharacters as plain } from "node:util";
 import { FooterComponent, InteractiveMode, initTheme, SessionManager } from "@earendil-works/pi-coding-agent";
 import { Container, Text, visibleWidth } from "@earendil-works/pi-tui";
 import extension from "../index.ts";
-import rmb from "../../rmb-cost/index.ts";
 import { SUMMARY } from "../presentation.ts";
+
+const rmbUrl = new URL("../../rmb-cost/index.ts", import.meta.url);
+const rmb = existsSync(rmbUrl) ? (await import(rmbUrl.href)).default : undefined;
 
 initTheme("dark", false);
 const sdk = import.meta.resolve("@earendil-works/pi-coding-agent");
@@ -15,8 +17,8 @@ const { setTheme } = await import(new URL("modes/interactive/theme/theme.js", sd
 const api = { on() {}, registerToolRenderer() {} };
 const rmbFirst = process.env.COST_LOAD_ORDER === "rmb-first";
 async function load() {
-	if (rmbFirst) { await rmb(api); extension(api); }
-	else { extension(api); await rmb(api); }
+	if (rmbFirst) { if (rmb) await rmb(api); extension(api); }
+	else { extension(api); if (rmb) await rmb(api); }
 }
 await load();
 const usage = (cost) => ({ input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15,
@@ -43,43 +45,51 @@ function host(parent = 1, child = 2, count = 1) {
 	return { footer, app, stats, manager, update: (cost) => { children = { costUSD: cost, count }; }, reconciliations: () => reconciliations };
 }
 
-test("real footer and /session show family cost once in RMB, parent token stats unchanged", () => {
+test("real footer and /session show family cost once, parent token stats unchanged", () => {
 	const h = host(0.0149, 0.0149);
-	assert.match(plain(h.footer.render(100)[1]), /¥0.20/);
+	assert.match(plain(h.footer.render(100)[1]), rmb ? /¥0.20/ : /\$0.030/);
 	h.app.chatContainer.addChild(new Text("User budget $9.000", 0, 0));
 	h.app.handleSessionCommand();
 	const output = textOf(h.app.chatContainer);
-	assert.match(output, /Parent: ¥0.10\n Subagents: ¥0.10\n Total: ¥0.20/);
+	assert.match(
+		output,
+		rmb ? /Parent: ¥0.10\n Subagents: ¥0.10\n Total: ¥0.20/ : /Parent: \$0.015\n Subagents: \$0.015\n Total: \$0.030/,
+	);
 	assert.match(output, /User budget \$9.000/);
 	assert.equal(h.stats.cost, 0.0149);
 	assert.equal(h.reconciliations(), 1);
 	assert.equal(h.footer.getSessionStats().usageTotals.input, 10);
 	h.update(1);
-	assert.match(plain(h.footer.render(100)[1]), /¥6.80/);
+	assert.match(plain(h.footer.render(100)[1]), rmb ? /¥6.80/ : /\$1.015/);
 	assert.equal(textOf(h.app.chatContainer), output, "previous /session messages are snapshots");
 });
 
 test("zero parent and children, no children and tiny charges", () => {
 	const h = host(0, 0.000001);
 	h.app.handleSessionCommand();
-	assert.match(textOf(h.app.chatContainer), /Parent: ¥0.00\n Subagents: ¥0.0000067\n Total: ¥0.0000067/);
+	assert.match(
+		textOf(h.app.chatContainer),
+		rmb
+			? /Parent: ¥0.00\n Subagents: ¥0.0000067\n Total: ¥0.0000067/
+			: /Parent: \$0.000\n Subagents: \$0.000\n Total: \$0.000/,
+	);
 	const zero = host(0, 0);
 	zero.app.handleSessionCommand();
-	assert.match(textOf(zero.app.chatContainer), /Subagents: ¥0.00/);
+	assert.match(textOf(zero.app.chatContainer), rmb ? /Subagents: ¥0.00/ : /Subagents: \$0.000/);
 	const none = host(1, 0, 0);
 	none.app.handleSessionCommand();
 	assert.doesNotMatch(textOf(none.app.chatContainer), /Subagents:/);
 });
 
-test("reload does not stack either extension, both load orders", async () => {
+test("reload does not stack extensions", async () => {
 	const before = [FooterComponent.prototype.getSessionStats, FooterComponent.prototype.render, InteractiveMode.prototype.handleSessionCommand];
 	for (let i = 0; i < 3; i++) await load();
 	assert.deepEqual([FooterComponent.prototype.getSessionStats, FooterComponent.prototype.render, InteractiveMode.prototype.handleSessionCommand], before);
 	const h = host();
 	h.app.handleSessionCommand();
 	assert.equal((textOf(h.app.chatContainer).match(/Subagents:/g) ?? []).length, 1);
-	assert.match(textOf(h.app.chatContainer), /Total: ¥20.10/);
-	assert.match(plain(h.footer.render(100)[1]), /¥20.10/);
+	assert.match(textOf(h.app.chatContainer), rmb ? /Total: ¥20.10/ : /Total: \$3.000/);
+	assert.match(plain(h.footer.render(100)[1]), rmb ? /¥20.10/ : /\$3.000/);
 });
 
 test("real rendered output fits narrow widths and rebuilds across themes", () => {

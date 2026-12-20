@@ -227,7 +227,7 @@ test("publisher failures cannot fail core appends, retries and adapter teardown 
 	assert.equal(sm._appendEntry, original);
 });
 
-test("initialization failure warns once; in-memory sessions create no accounting resources", (t) => {
+test("initialization failure warns once; in-memory sessions create no accounting resources", async (t) => {
 	const dir = fixture(t);
 	const parent = manager(dir, "parent");
 	symlinkSync(dir, ledgerDirectory(parent.getSessionFile()));
@@ -241,6 +241,22 @@ test("initialization failure warns once; in-memory sessions create no accounting
 	t.after(m.stop);
 	assert.equal(memory[SUMMARY], undefined);
 	assert.equal(m.notices.length, 0);
+
+	// An in-memory (--no-session) child WITH PI_SUBAGENT_PARENT_SESSION_FILE publishes to its parent
+	// and preserves its registration across /reload without double-counting.
+	const realParent = manager(dir, "parent-for-ephemeral");
+	const rp = run(realParent);
+	t.after(rp.stop);
+	const ephemeralChild = SessionManager.inMemory(dir, { id: "ephemeral-child" });
+	const ec1 = run(ephemeralChild, realParent.getSessionFile());
+	ephemeralChild.appendMessage(assistant(1.25));
+	ec1.stop();
+	// Simulate /reload on the same in-memory SessionManager (even without env var).
+	const ec2 = run(ephemeralChild);
+	t.after(ec2.stop);
+	ephemeralChild.appendMessage(assistant(0.75));
+	await waitFor(() => rp.summary().costUSD === 2);
+	assert.deepEqual(rp.summary(), { costUSD: 2, count: 1 });
 });
 
 test("resuming through a file symlink preserves the existing registration", async (t) => {

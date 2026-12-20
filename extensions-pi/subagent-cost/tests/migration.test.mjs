@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { FooterComponent, InteractiveMode } from "@earendil-works/pi-coding-agent";
-import rmb from "../../rmb-cost/index.ts";
 import costs from "../index.ts";
 
-test("warm upgrade adopts an existing RMB wrapper in either extension load order", async () => {
+const rmbUrl = new URL("../../rmb-cost/index.ts", import.meta.url);
+const rmb = existsSync(rmbUrl) ? (await import(rmbUrl.href)).default : undefined;
+
+test("warm upgrade adopts an existing RMB wrapper in either extension load order", { skip: !rmb }, async () => {
 	const api = { on() {}, registerToolRenderer() {} };
 	await rmb(api);
 	const methods = ["handleSessionCommand", "addCacheWarmingUsage", "addCompactionCostNotice", "addCacheMissNotice"];

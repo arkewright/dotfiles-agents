@@ -1,10 +1,17 @@
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CostPublisher, observeAppends, REGISTRATION, registrationIn, type Registration } from "./accounting.ts";
-import { CostLedger, publish, sessionPath } from "./ledger.ts";
+import { CostLedger, ledgerDirectory, publish, sessionPath } from "./ledger.ts";
 import { installPresentation, SUMMARY } from "./presentation.ts";
 
 /** Pi versions whose SessionManager routes every append through a synchronous `_appendEntry`. */
 const LEGACY_ADAPTER_VERSIONS = ["1.0.4", "1.1.0", "1.2.0"];
+
+/** Stable synthetic child paths for `--no-session` child SessionManagers across `/reload`. */
+const ephemeralChildFiles: WeakMap<object, string> = ((
+	globalThis as { __piSubagentCostEphemeral?: WeakMap<object, string> }
+).__piSubagentCostEphemeral ??= new WeakMap());
 
 export function isSupportedPiVersion(version: string): boolean {
 	if (LEGACY_ADAPTER_VERSIONS.includes(version)) return true;
@@ -51,19 +58,32 @@ export default function subagentCost(pi: ExtensionAPI): void {
 			release = undefined;
 		};
 		const file = manager.getSessionFile();
-		if (!file) return; // --no-session cannot supply persistent parent/child identities.
 		try {
-			const childFile = sessionPath(file);
-			ledger = new CostLedger(childFile, () => {
-				// setStatus requests a render even for an absent status. No extra footer label.
-				if (ctx.mode === "tui") ctx.ui.setStatus("subagent-cost", warned ? "subagent cost unavailable/stale" : undefined);
-			}, failed);
-			summary = (refresh = false) => {
-				if (refresh) ledger!.reconcile();
-				return ledger!.summary();
-			};
-			Reflect.set(manager, SUMMARY, summary);
-			reconcile = () => ledger!.reconcile();
+			let childFile: string | undefined;
+			if (file) {
+				childFile = sessionPath(file);
+				ledger = new CostLedger(childFile, () => {
+					// setStatus requests a render even for an absent status. No extra footer label.
+					if (ctx.mode === "tui") ctx.ui.setStatus("subagent-cost", warned ? "subagent cost unavailable/stale" : undefined);
+				}, failed);
+				summary = (refresh = false) => {
+					if (refresh) ledger!.reconcile();
+					return ledger!.summary();
+				};
+				Reflect.set(manager, SUMMARY, summary);
+				reconcile = () => ledger!.reconcile();
+			} else {
+				// Standalone `--no-session` parents create no ledger, while `--no-session` child
+				// subagents launched with PI_SUBAGENT_PARENT_SESSION_FILE still publish to their parent.
+				childFile = ephemeralChildFiles.get(manager);
+				if (!childFile) {
+					const inheritedParent = process.env.PI_SUBAGENT_PARENT_SESSION_FILE?.trim();
+					if (!inheritedParent) return;
+					const parent = sessionPath(inheritedParent);
+					childFile = join(ledgerDirectory(parent), "ephemeral", `${manager.getSessionId()}-${randomUUID()}.jsonl`);
+					ephemeralChildFiles.set(manager, childFile);
+				}
+			}
 			publisher = startPublisher(pi, ctx, childFile);
 			if (publisher) {
 				unobserve = observeAppends(manager, (entry) => {

@@ -1,7 +1,7 @@
-// Offline child process: real Pi session persistence, synthetic recorded usage, no provider calls.
+// Offline child process: real Pi session persistence (or --no-session), synthetic recorded usage, no provider calls.
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import extension from "../index.ts";
-const manager = SessionManager.open(process.argv[2]);
+const manager = process.argv[2] === "--no-session" ? SessionManager.inMemory() : SessionManager.open(process.argv[2]);
 const handlers = new Map();
 extension({ on: (name, fn) => handlers.set(name, fn), appendEntry: (type, data) => manager.appendCustomEntry(type, data) });
 const ctx = { sessionManager: manager, hasUI: false, mode: "print" };

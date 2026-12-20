@@ -2,7 +2,8 @@
 
 Adds registered subagents' recorded USD costs to Pi's footer. `/session` shows
 Parent, Subagents and Total; token counts and per-model details remain parent-only.
-With [rmb-cost](../rmb-cost), all three cost fields use its RMB formatter.
+If an optional currency formatter registers `Symbol.for("pi.cost.format-usd")` on
+`FooterComponent.prototype`, all three cost fields use it.
 
 Install this extension in both parent and child Pi processes, alongside the updated
 [jobs](../jobs) extension. Reload the parent before launching children. `job_start`
@@ -36,8 +37,9 @@ do not add costs twice. Invalid records retain the last valid in-memory total.
 ## Scope and recovery
 
 - Intended for local filesystems and one writer per Pi session, like Pi's own
-  session files. Direct children count; recursive subagent orchestration is not
-  supported. `--no-session` cannot provide persistent attribution.
+  session files. Direct children count (including `--no-session` child subagents
+  launched by a persistent parent session); recursive subagent orchestration and
+  `--no-session` parents are not supported.
 - Child publication works while the parent is absent. Costs remain after the
   child exits; shutdown/reload closes watchers and restores the append adapter.
 - A hard kill between Pi's transcript write and snapshot publication can leave
@@ -45,7 +47,7 @@ do not add costs twice. Invalid records retain the last valid in-memory total.
   not fsynced; this is not a power-loss-proof billing ledger.
 - Storage/watch errors warn once per session and never fail a successfully
   persisted agent turn. Fix the reported problem and `/reload`.
-- Pi **1.0.4, 1.1.0 and 1.2.0** are supported. There is no public extension event for every recorded
+- Pi **1.0.4, 1.1.0, 1.2.0, and >=1.10.0** are supported. There is no public extension event for every recorded
   charge, so a guarded per-instance `_appendEntry` adapter publishes after Pi's
   synchronous append succeeds. Footer statistics and `/session` rendering use
   reload-safe internal adapters too. Review these adapters before upgrading Pi.
@@ -61,11 +63,8 @@ From the repository root, with `PI_SDK_PATH` pointing to a supported Pi's `dist/
 and `PI_SCRATCHPAD_DIR` pointing to a private test workspace:
 
 ```sh
-JITI_FS_CACHE=false node --import ./extensions-pi/rmb-cost/tests/pi-loader.mjs \
+JITI_FS_CACHE=false node --import ./extensions-pi/subagent-cost/tests/pi-loader.mjs \
   --test extensions-pi/subagent-cost/tests/*.test.mjs
-COST_LOAD_ORDER=rmb-first JITI_FS_CACHE=false node \
-  --import ./extensions-pi/rmb-cost/tests/pi-loader.mjs \
-  --test extensions-pi/subagent-cost/tests/presentation.test.mjs
 ```
 
 Tests use real Pi session persistence/renderers and private child processes with
