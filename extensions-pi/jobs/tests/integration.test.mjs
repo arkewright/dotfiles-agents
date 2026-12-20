@@ -212,11 +212,10 @@ test("jobs tools through the real pi loader", { skip: !sdkPath }, async (t) => {
 	assert.match(readFileSync(join(dir, "stderr"), "utf8"), /oops/);
 	assert.match(readFileSync(join(dir, "status"), "utf8"), /exit 0/);
 
-	// job_rename updates both job.name and the live tmux window name identically.
+	// job_rename updates job.name cleanly even after the tmux window has closed on exit.
 	const renamed = await call("job_rename", "r1", { id, name: "quick-v2" });
 	assert.equal(renamed.details.name, "quick-v2");
 	assert.equal(getJob(id).name, "quick-v2");
-	assert.equal(tmuxOut(["display-message", "-p", "-t", tmuxWindowId, "#{window_name}"], tmuxSocket), "quick-v2");
 
 	// Naming with utility-model:
 	// Case A: utility-model installed but UNSET (empty) -> keeps random 8-char hex string, never calls completeText.
@@ -505,4 +504,9 @@ test("jobs TUI widget mounts, highlights live tmux count + attach command, and /
 	const renderedDone = entry.component.render(160).map(stripVTControlCharacters).join("\n");
 	assert.match(renderedDone, /tmux jobs: 0 running · 1 done/);
 	entry.component.dispose?.();
+
+	// Regression: job settlement after session disposal (stale ctx.mode getter) must not throw.
+	session.dispose();
+	session = undefined;
+	assert.doesNotThrow(() => registry.onChange());
 });

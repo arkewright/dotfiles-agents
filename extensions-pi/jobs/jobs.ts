@@ -404,12 +404,13 @@ async function openTmuxWindow(options: {
 
 		// Configure per-window options only (never mutate the user's whole tmux session).
 		for (const [opt, val] of [
-			["remain-on-exit", "on"],
 			["automatic-rename", "off"],
 			["allow-rename", "off"],
+			["allow-set-title", "off"],
 		] as const) {
 			await runTmux(["set-window-option", "-t", windowId, opt, val], session.socket).catch(() => {});
 		}
+		await runTmux(["select-pane", "-t", windowId, "-T", options.windowName], session.socket).catch(() => {});
 
 		registry.tmuxWindows.add(windowId);
 		return { session, windowId };
@@ -418,6 +419,11 @@ async function openTmuxWindow(options: {
 
 function renameTmuxWindowSync(windowId: string, newName: string, socket: string | undefined): void {
 	runTmuxSync(["rename-window", "-t", windowId, "--", newName], socket);
+	try {
+		runTmuxSync(["select-pane", "-t", windowId, "-T", newName], socket);
+	} catch {
+		// Pane may have already exited if the window closed.
+	}
 }
 
 function killTmuxWindowSync(windowId: string, socket: string | undefined): void {

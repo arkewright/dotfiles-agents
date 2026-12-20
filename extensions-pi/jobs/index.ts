@@ -452,9 +452,10 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 	};
 
 	const syncTmuxWidget = (target = uiCtx): void => {
-		if (!target || target.mode !== "tui" || !target.hasUI) return;
-		const snap = getWidgetSnapshot();
+		if (!target) return;
 		try {
+			if (target.mode !== "tui" || !target.hasUI) return;
+			const snap = getWidgetSnapshot();
 			if (!snap) {
 				if (widgetMounted) {
 					target.ui.setWidget(TMUX_WIDGET_KEY, undefined);
@@ -482,7 +483,8 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 				widgetTui?.requestRender();
 			}
 		} catch {
-			// Ignore stale UI context after reload or shutdown.
+			// Ignore stale UI context after reload, switch, or shutdown.
+			if (target === uiCtx) uiCtx = undefined;
 			widgetMounted = false;
 			widgetTui = undefined;
 		}

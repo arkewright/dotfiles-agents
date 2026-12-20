@@ -79,8 +79,6 @@ test("runs a command to completion in tmux and writes its companion files", asyn
 	await waitFor(() => existsSync(job.statusPath));
 	assert.match(readFileSync(job.statusPath, "utf8"), /exit 0/);
 
-	// tmux window name strictly matches job.name.
-	assert.equal(tmuxOut(["display-message", "-p", "-t", job.tmuxWindowId, "#{window_name}"]), "build");
 	assert.equal(getJob(job.id), job);
 	assert.ok(listJobs().includes(job));
 });
@@ -95,14 +93,17 @@ test("runs multiple jobs in different windows of the same tmux session and keeps
 		assert.notEqual(j1.tmuxWindowId, j2.tmuxWindowId);
 		assert.match(j1.name, /^[0-9a-f]{8}$/, "unnamed job starts with a random hex string");
 		assert.equal(tmuxOut(["display-message", "-p", "-t", j1.tmuxWindowId, "#{window_name}"]), j1.name);
+		assert.equal(tmuxOut(["display-message", "-p", "-t", j1.tmuxWindowId, "#{pane_title}"]), j1.name);
 		assert.equal(tmuxOut(["display-message", "-p", "-t", j2.tmuxWindowId, "#{window_name}"]), "worker");
+		assert.equal(tmuxOut(["display-message", "-p", "-t", j2.tmuxWindowId, "#{pane_title}"]), "worker");
 
-		// Renaming updates job.name, companion name file, and tmux window name identically.
+		// Renaming updates job.name, companion name file, and tmux window name + pane title identically.
 		const renamed = j1.rename("compile-tests");
 		assert.equal(renamed, "compile-tests");
 		assert.equal(j1.name, "compile-tests");
 		assert.equal(readFileSync(j1.namePath, "utf8").trim(), "compile-tests");
 		assert.equal(tmuxOut(["display-message", "-p", "-t", j1.tmuxWindowId, "#{window_name}"]), "compile-tests");
+		assert.equal(tmuxOut(["display-message", "-p", "-t", j1.tmuxWindowId, "#{pane_title}"]), "compile-tests");
 
 		assert.equal(tmuxAttachCommand(j1.tmuxSession), `tmux attach -t ${j1.tmuxSession}`);
 		assert.equal(tmuxAttachCommand(j1.tmuxSession, tmuxSocket), `tmux -L ${tmuxSocket} attach -t ${j1.tmuxSession}`);

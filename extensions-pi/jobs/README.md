@@ -29,9 +29,9 @@ which signals the job's process group from pi itself.
 
 - **Already inside tmux (`$TMUX` set)**: reuses the current tmux session that Pi is running in
   instead of creating a new session. Each job opens a detached window (`new-window -d`) with
-  per-window options (`remain-on-exit on`, `automatic-rename off`, `allow-rename off`) so your own
-  windows are untouched. On Pi exit, only job windows created by this Pi are removed — your tmux
-  session is never killed.
+  per-window options (`automatic-rename off`, `allow-rename off`, `allow-set-title off`) and syncs
+  both `window_name` and `pane_title` so your own windows are untouched. On Pi exit, only job windows
+  created by this Pi are removed — your tmux session is never killed.
 - **Outside tmux (`$TMUX` unset)**: lazily creates one dedicated session (`pi-jobs-<shortId>`) per
   Pi instance; all jobs started by this agent run as separate windows in that single session. On Pi
   exit, that session is torn down.
