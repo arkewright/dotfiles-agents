@@ -205,14 +205,78 @@ test("rename migrates unread mail atomically and switchBus isolates rooms", () =
 	b.resume("hold", 0);
 	assert.deepEqual(received, ["before-rename"]);
 
-	// Switch room -> no longer visible in "default"
+	// Switch room -> no longer visible in "default", and old non-empty inbox is cleaned up
+	b.pause("hold");
+	a.send("backend", "stranded-in-old-room");
 	const moved = b.switchBus("room-2");
+	b.resume("hold", 0);
 	assert.deepEqual(moved, { bus: "room-2", name: "backend" });
 	assert.deepEqual(a.listPeers().map((p) => p.name), ["~/a"]);
 	assert.deepEqual(b.listPeers().map((p) => p.name), ["backend"]);
+	assert.equal(existsSync(join(root, "default", "inbox", encodePeerKey("backend"))), false, "old inbox removed on switchBus");
 
 	a.close();
 	b.close();
+});
+
+test("discards ghost mail written for a previous closed owner when a new agent reclaims the same name", () => {
+	const root = join(base, "ghost-mail");
+	const livePids = new Set([6001, 6002, 6003]);
+	const isAlive = (pid) => livePids.has(pid);
+
+	const sender = new AgentBusClient({ rootDir: root, cwd: "/home/u/s", home: "/home/u", pid: 6001, isAlive, pollIntervalMs: 5000 });
+	const firstReview = new AgentBusClient({
+		rootDir: root,
+		requestedName: "review",
+		cwd: "/home/u/r1",
+		home: "/home/u",
+		pid: 6002,
+		isAlive,
+		pollIntervalMs: 5000,
+	});
+	const oldInstanceId = firstReview.instanceId;
+	firstReview.close();
+
+	// Simulate an in-flight send() that resolved firstReview right before close() and wrote after close().
+	const ghostInbox = join(root, "default", "inbox", encodePeerKey("review"));
+	mkdirSync(ghostInbox, { recursive: true, mode: 0o700 });
+	writeFileSync(
+		join(ghostInbox, "000000000000001-000001-deadbeef.json"),
+		JSON.stringify({
+			id: "deadbeef",
+			seq: 1,
+			bus: "default",
+			from: "~/s",
+			to: "review",
+			toInstanceId: oldInstanceId,
+			broadcast: false,
+			message: "stale instructions for dead agent",
+			timestamp: Date.now(),
+		}) + "\n",
+	);
+
+	const secondReceived = [];
+	const secondReview = new AgentBusClient({
+		rootDir: root,
+		requestedName: "review",
+		cwd: "/home/u/r2",
+		home: "/home/u",
+		pid: 6003,
+		isAlive,
+		pollIntervalMs: 5000,
+		onMail: (m) => secondReceived.push(m.message),
+	});
+	secondReview.drain();
+	assert.deepEqual(secondReceived, [], "ghost mail addressed to dead owner must be discarded");
+	assert.deepEqual(readdirSync(secondReview.inboxDir), [], "ghost mail file removed from inbox");
+
+	// Fresh mail addressed to secondReview arrives normally.
+	sender.send("review", "for-new-owner");
+	secondReview.drain();
+	assert.deepEqual(secondReceived, ["for-new-owner"]);
+
+	sender.close();
+	secondReview.close();
 });
 
 test("enforces per-pair rate limit and cleans up empty directories on close", () => {

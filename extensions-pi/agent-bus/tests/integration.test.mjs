@@ -190,6 +190,7 @@ test("agent-bus extension through the real pi loader", { skip: !sdkPath }, async
 		bus: "default",
 		requestedName: "~/dev/peer-worker",
 		cwd: join(homedir(), "dev", "peer-worker"),
+		parent: expectedName,
 		pid: process.pid,
 		pollIntervalMs: 25,
 		onMail: (m) => peerReceived.push(m),
@@ -201,7 +202,7 @@ test("agent-bus extension through the real pi loader", { skip: !sdkPath }, async
 
 	const listed = await call("agent_list", "l1", {});
 	assert.match(listed.content[0].text, new RegExp(expectedName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-	assert.match(listed.content[0].text, /~\/dev\/peer-worker/);
+	assert.match(listed.content[0].text, /~\/dev\/peer-worker \[idle, child\]/);
 
 	const sent = await call("agent_send", "s1", { to: "~/dev/peer-worker", message: "check tests" });
 	assert.match(sent.content[0].text, /Sent message to ~\/dev\/peer-worker/);
@@ -284,6 +285,44 @@ test("agent-bus extension through the real pi loader", { skip: !sdkPath }, async
 	assert.equal(globalThis.__agentBusRenames[1].newName, "leader");
 	await agentsCmd.handler("send ~/dev/peer-worker ping-from-cmd", cmdCtx);
 	await waitFor(() => peerReceived.some((m) => m.message === "ping-from-cmd"));
+
+	// 7b. An in-process secondary AgentSession (e.g. /btw) loading agent-bus must NOT hijack
+	// globalThis.__piAgentBus.deliver or unregister the primary agent on dispose().
+	const sideLoader = new sdk.DefaultResourceLoader({
+		cwd,
+		agentDir,
+		noExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+		additionalExtensionPaths: [new URL("../index.ts", import.meta.url).pathname],
+	});
+	await sideLoader.reload();
+	const sideSession = (
+		await sdk.createAgentSession({
+			cwd,
+			agentDir,
+			resourceLoader: sideLoader,
+			sessionManager: sdk.SessionManager.inMemory(cwd, { id: session.sessionManager.getSessionId() }),
+		})
+	).session;
+	await sideSession.bindExtensions({ onError: (error) => errors.push(error.error), mode: "print" });
+	sideSession.dispose();
+
+	assert.equal(provider.getName(), "leader", "primary agent remains registered after /btw side session dispose");
+	assert.ok(peer.listPeers().some((p) => p.name === "leader"), "primary peer file still live on disk");
+	deliveredMail.length = 0;
+	peer.send("leader", "after-side-dispose");
+	await waitFor(() => deliveredMail.length === 1);
+	assert.equal(deliveredMail[0].message, "after-side-dispose");
+
+	// 7c. /agents bus emits pi.agent-bus:renamed and moves rooms cleanly.
+	await agentsCmd.handler("bus room-b", cmdCtx);
+	assert.equal(provider.getBus(), "room-b");
+	assert.equal(globalThis.__agentBusRenames.at(-1).bus, "room-b");
+	await agentsCmd.handler("bus default", cmdCtx);
+	assert.equal(provider.getBus(), "default");
 
 	// 8. agent_kill unregisters immediately, calls shutdown(), and schedules abort() in TUI mode.
 	const killed = await call("agent_kill", "k1", { reason: "work done" });

@@ -17,14 +17,15 @@ import {
 	closeSync,
 	constants,
 	type FSWatcher,
+	linkSync,
 	lstatSync,
 	mkdirSync,
-	openSync,
 	readdirSync,
 	readFileSync,
 	renameSync,
 	rmdirSync,
 	rmSync,
+	statSync,
 	watch,
 	writeFileSync,
 } from "node:fs";
@@ -43,6 +44,7 @@ const RATE_WINDOW_MS = 60_000;
 const POLL_INTERVAL_MS = 1_000;
 const MAX_SUFFIX_ATTEMPTS = 999;
 const MAX_KEY_BYTES = 220;
+const STALE_CORRUPT_PEER_MS = 5_000;
 
 export type PeerStatus = "idle" | "busy" | "compacting";
 
@@ -50,6 +52,7 @@ export interface PeerRecord {
 	name: string;
 	bus: string;
 	pid: number;
+	instanceId?: string;
 	cwd: string;
 	displayCwd: string;
 	status: PeerStatus;
@@ -67,6 +70,7 @@ export interface MailMessage {
 	bus: string;
 	from: string;
 	to: string;
+	toInstanceId?: string;
 	broadcast: boolean;
 	message: string;
 	timestamp: number;
@@ -239,9 +243,11 @@ export function listLivePeers(bus: string, options?: BusRootOptions & { isAlive?
 		const key = entry.slice(0, -".json".length);
 		const record = readPeerFile(fullPath);
 		if (!record) {
-			// Corrupt or half-removed file; clean up if empty/unparseable.
+			// Only reap unparseable files once aged so a transient filesystem race is never unlinked early.
 			try {
-				rmSync(fullPath, { force: true });
+				if (Date.now() - statSync(fullPath).mtimeMs >= STALE_CORRUPT_PEER_MS) {
+					rmSync(fullPath, { force: true });
+				}
 			} catch {
 				// Ignore races.
 			}
@@ -289,6 +295,7 @@ export interface AgentBusClientOptions {
 export class AgentBusClient {
 	readonly rootDir: string;
 	readonly pid: number;
+	readonly instanceId: string;
 	readonly home: string;
 	private _bus: string;
 	private _name: string;
@@ -310,6 +317,7 @@ export class AgentBusClient {
 	constructor(options: AgentBusClientOptions) {
 		this.rootDir = busRootDir(options.rootDir);
 		this.pid = options.pid ?? process.pid;
+		this.instanceId = randomBytes(6).toString("hex");
 		this.home = options.home ?? homedir();
 		this.pollIntervalMs = options.pollIntervalMs ?? POLL_INTERVAL_MS;
 		this.rateLimit = options.rateLimit ?? readRateLimit();
@@ -328,6 +336,7 @@ export class AgentBusClient {
 		const now = Date.now();
 		const meta: Omit<PeerRecord, "name" | "bus"> = {
 			pid: this.pid,
+			instanceId: this.instanceId,
 			cwd: resolve(options.cwd),
 			displayCwd: formatHomePath(options.cwd, this.home),
 			status: "idle",
@@ -378,10 +387,13 @@ export class AgentBusClient {
 		allowSuffix: boolean,
 	): { record: PeerRecord; peerPath: string; inboxDir: string } {
 		const paths = busPaths(this.rootDir, bus);
-		ensurePrivateDir(paths.root);
-		ensurePrivateDir(paths.dir);
-		ensurePrivateDir(paths.peersDir);
-		ensurePrivateDir(paths.inboxRoot);
+		const ensureBusDirs = () => {
+			ensurePrivateDir(paths.root);
+			ensurePrivateDir(paths.dir);
+			ensurePrivateDir(paths.peersDir);
+			ensurePrivateDir(paths.inboxRoot);
+		};
+		ensureBusDirs();
 
 		const maxAttempts = allowSuffix ? MAX_SUFFIX_ATTEMPTS : 1;
 		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -390,38 +402,55 @@ export class AgentBusClient {
 			const peerPath = join(paths.peersDir, `${key}.json`);
 			const inboxDir = join(paths.inboxRoot, key);
 
-			for (let retry = 0; retry < 2; retry++) {
-				let fd: number | undefined;
+			for (let retry = 0; retry < 3; retry++) {
+				const record: PeerRecord = { ...meta, name: candidate, bus };
+				const tmp = join(paths.peersDir, `.claim.${this.pid}.${randomBytes(4).toString("hex")}.tmp`);
 				try {
-					fd = openSync(peerPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-					const record: PeerRecord = { ...meta, name: candidate, bus };
-					writeFileSync(fd, `${JSON.stringify(record)}\n`, "utf8");
-					closeSync(fd);
-					fd = undefined;
+					writeFileSync(tmp, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+					linkSync(tmp, peerPath);
 					ensurePrivateDir(inboxDir);
 					return { record, peerPath, inboxDir };
 				} catch (error) {
-					if (fd !== undefined) {
-						try {
-							closeSync(fd);
-						} catch {
-							// Ignore close failure.
-						}
+					const code = (error as NodeJS.ErrnoException).code;
+					if (code === "ENOENT") {
+						// A concurrent close() removed empty bus dirs between ensureBusDirs() and write/link.
+						ensureBusDirs();
+						continue;
 					}
-					if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+					if (code !== "EEXIST") throw error;
 					const existing = readPeerFile(peerPath);
-					if (!existing || !this.isAlive(existing.pid)) {
+					if (!existing) {
+						if (!this.peerFileRecentlyTouched(peerPath)) {
+							reapDeadPeer(peerPath, inboxDir);
+							continue;
+						}
+					} else if (!this.isAlive(existing.pid)) {
 						reapDeadPeer(peerPath, inboxDir);
 						continue;
 					}
 					if (!allowSuffix) {
-						throw new Error(`Agent name ${JSON.stringify(candidate)} is already in use by PID ${existing.pid}`);
+						const ownerInfo = existing ? ` by PID ${existing.pid}` : "";
+						throw new Error(`Agent name ${JSON.stringify(candidate)} is already in use${ownerInfo}`);
 					}
 					break;
+				} finally {
+					try {
+						rmSync(tmp, { force: true });
+					} catch {
+						// Best-effort temp cleanup.
+					}
 				}
 			}
 		}
 		throw new Error(`Could not claim a unique agent name based on ${JSON.stringify(baseName)}`);
+	}
+
+	private peerFileRecentlyTouched(peerPath: string): boolean {
+		try {
+			return Date.now() - statSync(peerPath).mtimeMs < STALE_CORRUPT_PEER_MS;
+		} catch {
+			return false;
+		}
 	}
 
 	private startWatching(): void {
@@ -536,6 +565,12 @@ export class AgentBusClient {
 				continue;
 			}
 
+			if (mail.toInstanceId !== undefined && mail.toInstanceId !== this._record.instanceId) {
+				// Stale mail written during a send/close race for a previous owner of this agent name.
+				rmSync(processing, { force: true });
+				continue;
+			}
+
 			try {
 				this.onMail(mail);
 				rmSync(processing, { force: true });
@@ -618,6 +653,7 @@ export class AgentBusClient {
 				bus: this._bus,
 				from: this._name,
 				to: target.name,
+				...(target.instanceId ? { toInstanceId: target.instanceId } : {}),
 				broadcast,
 				message,
 				timestamp,
@@ -655,6 +691,9 @@ export class AgentBusClient {
 		const oldPeerPath = this._peerPath;
 		const oldInboxDir = this._inboxDir;
 
+		// Unregister old peer file before draining/migrating oldInboxDir so new sends target newName.
+		rmSync(oldPeerPath, { force: true });
+
 		// Migrate any unread mail files to the new inbox before switching watchers.
 		try {
 			for (const file of readdirSync(oldInboxDir)) {
@@ -674,8 +713,11 @@ export class AgentBusClient {
 		this._inboxDir = claimed.inboxDir;
 		this._record = claimed.record;
 		this.startWatching();
-		rmSync(oldPeerPath, { force: true });
-		tryRmdir(oldInboxDir);
+		try {
+			rmSync(oldInboxDir, { recursive: true, force: true });
+		} catch {
+			tryRmdir(oldInboxDir);
+		}
 		this.drain();
 		return this._name;
 	}
@@ -701,6 +743,7 @@ export class AgentBusClient {
 		const oldPeerPath = this._peerPath;
 		const oldInboxDir = this._inboxDir;
 
+		rmSync(oldPeerPath, { force: true });
 		this._bus = newBus;
 		this._name = claimed.record.name;
 		this._peerPath = claimed.peerPath;
@@ -708,8 +751,11 @@ export class AgentBusClient {
 		this._record = claimed.record;
 		this.startWatching();
 
-		rmSync(oldPeerPath, { force: true });
-		tryRmdir(oldInboxDir);
+		try {
+			rmSync(oldInboxDir, { recursive: true, force: true });
+		} catch {
+			tryRmdir(oldInboxDir);
+		}
 		tryRmdir(oldPaths.peersDir);
 		tryRmdir(oldPaths.inboxRoot);
 		tryRmdir(oldPaths.dir);

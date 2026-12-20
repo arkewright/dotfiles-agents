@@ -56,6 +56,7 @@ export type AgentBusProviderReply = (provider: AgentBusProvider) => void;
 interface GlobalBusState {
 	client: AgentBusClient | undefined;
 	deliver: (mail: MailMessage) => void;
+	owner: symbol | undefined;
 	exitHookInstalled: boolean;
 }
 
@@ -67,6 +68,7 @@ function getGlobalState(): GlobalBusState {
 		holder.__piAgentBus = {
 			client: undefined,
 			deliver: () => {},
+			owner: undefined,
 			exitHookInstalled: false,
 		};
 	}
@@ -88,18 +90,27 @@ function modelLabel(ctx: ExtensionContext): string | undefined {
 	return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
 }
 
-function notify(ctx: ExtensionContext, text: string, level: "info" | "warning" | "error" = "info"): void {
-	if (ctx.hasUI) ctx.ui.notify(text, level);
-	else if (level === "info") console.log(text);
+function notify(ctx: ExtensionContext | undefined, text: string, level: "info" | "warning" | "error" = "info"): void {
+	try {
+		if (ctx?.hasUI) {
+			ctx.ui.notify(text, level);
+			return;
+		}
+	} catch {
+		// Stale context after reload, session replacement, or disposal.
+	}
+	if (level === "info") console.log(text);
 	else console.error(text);
 }
 
-function formatPeerList(bus: string, selfName: string, peers: readonly PeerRecord[]): string {
+function formatPeerList(bus: string, selfName: string, peers: readonly PeerRecord[], selfParent?: string): string {
 	const header = `Bus: ${bus} · You: ${selfName} (${peers.length} online)`;
 	if (peers.length === 0) return header;
 	const lines = peers.map((peer) => {
 		const tags: string[] = [peer.status];
 		if (peer.name === selfName) tags.push("self");
+		if (selfParent && peer.name === selfParent) tags.push("parent");
+		if (peer.parent === selfName) tags.push("child");
 		if (peer.model) tags.push(peer.model);
 		if (peer.sessionName) tags.push(JSON.stringify(peer.sessionName));
 		const dirNote = peer.displayCwd !== peer.name ? ` · ${peer.displayCwd}` : "";
@@ -138,11 +149,15 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	});
 
 	const globalState = getGlobalState();
+	const instanceId = Symbol("agent-bus-instance");
 	let activeCtx: ExtensionContext | undefined;
 	let running = false;
 	let compacting = false;
 
-	globalState.deliver = (mail: MailMessage) => {
+	/** True when an in-process side session (e.g. /btw) loaded extensions while the main session is active. */
+	const isSecondary = (): boolean => globalState.owner !== undefined && globalState.owner !== instanceId;
+
+	const defaultDeliver = (mail: MailMessage) => {
 		pi.sendMessage(
 			{
 				customType: "agent-mail",
@@ -153,6 +168,9 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 			{ triggerTurn: true, deliverAs: "steer" },
 		);
 	};
+	if (globalState.owner === undefined) {
+		globalState.deliver = defaultDeliver;
+	}
 
 	pi.registerMessageRenderer("agent-mail", createAgentMailMessageRenderer());
 
@@ -212,9 +230,17 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	}
 
 	function requireClient(ctx?: ExtensionContext): AgentBusClient {
-		const targetCtx = ctx ?? activeCtx;
-		if (targetCtx) return ensureClient(targetCtx);
-		if (globalState.client && !globalState.client.closed) return globalState.client;
+		if (ctx) return ensureClient(ctx);
+		const existing = globalState.client;
+		if (existing && !existing.closed && existing.rootDir === busRootDir()) return existing;
+		if (activeCtx) {
+			try {
+				return ensureClient(activeCtx);
+			} catch {
+				activeCtx = undefined;
+			}
+		}
+		if (existing && !existing.closed) return existing;
 		throw new Error("Agent bus is not active.");
 	}
 
@@ -244,6 +270,9 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
+		if (isSecondary()) return;
+		globalState.owner = instanceId;
+		globalState.deliver = defaultDeliver;
 		activeCtx = ctx;
 		running = false;
 		compacting = false;
@@ -256,20 +285,27 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
-		activeCtx = ctx;
-		const client = ensureClient(ctx);
+		const client = isSecondary()
+			? (globalState.client && !globalState.client.closed ? globalState.client : undefined)
+			: (() => {
+					activeCtx = ctx;
+					return ensureClient(ctx);
+				})();
+		if (!client) return;
 		const text = busGuideline(client);
 		const guidelines = event.systemPromptOptions.promptGuidelines;
 		if (!guidelines.includes(text)) guidelines.push(text);
 	});
 
 	pi.on("agent_start", (_event, ctx) => {
+		if (isSecondary()) return;
 		activeCtx = ctx;
 		running = true;
 		if (!compacting) ensureClient(ctx).updateMeta({ status: "busy" });
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
+		if (isSecondary()) return;
 		activeCtx = ctx;
 		running = false;
 		const client = globalState.client;
@@ -279,12 +315,14 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("model_select", (_event, ctx) => {
+		if (isSecondary()) return;
 		activeCtx = ctx;
 		const client = globalState.client;
 		if (client && !client.closed) client.updateMeta({ model: modelLabel(ctx) });
 	});
 
 	pi.on("session_info_changed", (_event, ctx) => {
+		if (isSecondary()) return;
 		activeCtx = ctx;
 		const client = globalState.client;
 		if (client && !client.closed) {
@@ -296,6 +334,7 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	// run against an active compaction. Flush shortly after compaction finishes (50ms avoids racing
 	// with overflow auto-retry starting a new turn).
 	pi.on("session_before_compact", (_event, ctx) => {
+		if (isSecondary()) return;
 		activeCtx = ctx;
 		compacting = true;
 		const client = ensureClient(ctx);
@@ -304,6 +343,7 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	});
 
 	const finishCompaction = (ctx: ExtensionContext) => {
+		if (isSecondary()) return;
 		activeCtx = ctx;
 		compacting = false;
 		const client = globalState.client;
@@ -316,18 +356,22 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	pi.on("session_compact_failed", (_event, ctx) => finishCompaction(ctx));
 
 	pi.on("session_before_tree", (_event, ctx) => {
+		if (isSecondary()) return;
 		activeCtx = ctx;
 		ensureClient(ctx).pause("tree");
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
+		if (isSecondary()) return;
 		activeCtx = ctx;
 		const client = globalState.client;
 		if (client && !client.closed) client.resume("tree", 0);
 	});
 
 	pi.on("session_shutdown", (event) => {
+		if (isSecondary()) return;
 		activeCtx = undefined;
+		if (globalState.owner === instanceId) globalState.owner = undefined;
 		const client = globalState.client;
 		if (!client || client.closed) return;
 		if (event.reason === "quit") {
@@ -349,13 +393,13 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 		parameters: Type.Object({}),
 		...createAgentToolRenderers("list"),
 		async execute(_toolCallId, _params, _signal, _onUpdate, ctx: ExtensionToolContext) {
-			activeCtx = ctx;
-			const client = ensureClient(ctx);
+			if (!isSecondary()) activeCtx = ctx;
+			const client = isSecondary() ? requireClient() : ensureClient(ctx);
 			const peers = client.listPeers();
 			const others = peers.filter((p) => p.name !== client.name).length;
 			const summary = `${peers.length} online (${others} peer${others === 1 ? "" : "s"}) · bus ${client.bus}`;
 			return {
-				content: [{ type: "text", text: formatPeerList(client.bus, client.name, peers) }],
+				content: [{ type: "text", text: formatPeerList(client.bus, client.name, peers, client.record.parent) }],
 				details: { bus: client.bus, name: client.name, summary },
 			};
 		},
@@ -532,11 +576,11 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 			return null;
 		},
 		handler: async (args, ctx) => {
-			activeCtx = ctx;
-			const client = ensureClient(ctx);
+			if (!isSecondary()) activeCtx = ctx;
+			const client = isSecondary() ? requireClient() : ensureClient(ctx);
 			const trimmed = args.trim();
 			if (!trimmed || trimmed === "list") {
-				notify(ctx, formatPeerList(client.bus, client.name, client.listPeers()), "info");
+				notify(ctx, formatPeerList(client.bus, client.name, client.listPeers(), client.record.parent), "info");
 				return;
 			}
 			const firstSpace = trimmed.search(/\s/);
@@ -563,7 +607,16 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				try {
+					const oldName = client.name;
+					const oldBus = client.bus;
 					const moved = client.switchBus(rest);
+					if (moved.name !== oldName || moved.bus !== oldBus) {
+						pi.events.emit(AGENT_BUS_RENAMED_CHANNEL, {
+							bus: moved.bus,
+							oldName,
+							newName: moved.name,
+						} satisfies AgentBusRenamedEvent);
+					}
 					notify(ctx, `Switched to bus ${moved.bus} as ${moved.name}.`, "info");
 				} catch (error) {
 					notify(ctx, error instanceof Error ? error.message : String(error), "error");
