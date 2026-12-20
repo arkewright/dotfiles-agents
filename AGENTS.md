@@ -45,6 +45,7 @@ Locally customized files (update as local edits are added or removed):
   - `tests/accounting.test.mjs`: added coverage for lazy session directories and `isSupportedPiVersion()`.
 
 Local-only components (not from upstream; leave untouched during sync):
+- `README.md`: repository overview tailored to this personal collection (do not overwrite from upstream).
 - `AGENTS/SYSTEM.md`: custom Pi system prompt (with `<docs>` extracted into `skills-pi/pi-docs`).
 - `skills-pi/pi-docs/`: Pi-only skill for locating and reading local Pi harness documentation and examples.
 - `extensions-pi/utility-model/`: Pi extension configuring a helper model and thinking level (`~/.pi/agent/utility-model.json`) discovered by other extensions over `pi.events` (`pi.utility-model:get`).
