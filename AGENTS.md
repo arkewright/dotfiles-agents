@@ -37,6 +37,8 @@ Locally customized files (update as local edits are added or removed):
   - `permissions.ts` + `tests/permissions.test.mjs`: allow session-control tools (`job_rename`, `agent_list`, `agent_send`, `agent_rename`, `agent_kill`, `list_scheduled_tasks`, `cancel_scheduled_task`, and session-scoped non-shell `schedule_task`) under `read-only` while continuing to review/deny shell or global/cwd scheduled tasks.
 - `skills-pi/pi-subagents/`:
   - `SKILL.md`: unified on interactive `pi` subagents via `job_start(pty: true)` + `--no-session` default + `agent-bus` (`agent_send`, `agent_rename`, `agent_kill`) with 5-minute scheduled exit when a scheduler extension (`schedule_task`) is loaded.
+- `examples/config/pi.settings.json`:
+  - Personal Pi settings (`~/.pi/agent/settings.json`), installed by `install.sh --pi` / `--only-pi`; never overwrite from upstream.
 - `extensions-pi/subagent-cost/`:
   - `ledger.ts`: walk up to nearest existing ancestor in `sessionPath()` and safely create missing parent session directories in `prepareDirectory()` for Pi 1.10+ lazy session directory creation.
   - `index.ts`: replaced exact `ADAPTER_VERSIONS` check with `isSupportedPiVersion()` allowing legacy `1.0.4`/`1.1.0`/`1.2.0` and all versions `>=1.10.0`.
@@ -47,7 +49,7 @@ Local-only components (not from upstream; leave untouched during sync):
 - `skills-pi/pi-docs/`: Pi-only skill for locating and reading local Pi harness documentation and examples.
 - `extensions-pi/utility-model/`: Pi extension configuring a helper model and thinking level (`~/.pi/agent/utility-model.json`) discovered by other extensions over `pi.events` (`pi.utility-model:get`).
 - `extensions-pi/agent-bus/`: Pi extension providing zero-daemon cross-agent messaging (`agent_list`, `agent_send`, `agent_rename`, `agent_kill`, `/agents`) over a shared local maildir bus with compaction/tree-safe queuing and `pi.agent-bus:renamed` sync events.
-- `install.sh`: custom installer (default `~/.agents/skills`, optional Pi `skills-pi/*` + `extensions-pi/*` + `AGENTS/*`, direct overwrite with warning and no backups); never overwrite with upstream `install.sh`.
+- `install.sh`: custom installer (default `~/.agents/skills`, optional Pi `skills-pi/*` + `extensions-pi/*` + `AGENTS/*` + `examples/config/pi.settings.json`, direct overwrite with warning and no backups); never overwrite with upstream `install.sh`.
 
 ## Scope Changes & Keeping AGENTS.md Updated
 
@@ -84,7 +86,7 @@ Currently excluded paths when syncing from upstream (remove an entry if re-adopt
 
 - Repository metadata & CI: `.git/`, `.gitignore`, `.gitattributes`, `.github/` (previously `workflows/installer.yml`)
 - Upstream docs & installer: `README.md`, `install.sh`, `installer/`
-- Upstream examples, tests, & tools: `examples/` (`examples/config/`), `tests/`, `tools/` (`tools/codex-quota`)
+- Upstream examples, tests, & tools: `examples/` (except locally customized `examples/config/pi.settings.json`), `tests/`, `tools/` (`tools/codex-quota`)
 - Codex-specific skills: `skills-codex/` (`monitor-wakeup`)
 - Pi extensions under `extensions-pi/`:
   - `advisor` (tool-free advisor model review)

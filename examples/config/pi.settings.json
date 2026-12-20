@@ -1,0 +1,21 @@
+{
+  "packages": [
+    "../../dev/pi-cliproxyapi-provider",
+    "npm:@tmustier/pi-usage-extension",
+    "npm:@jl1990/pi-scheduler"
+  ],
+  "lastChangelogVersion": "1.10.0",
+  "hideThinkingBlock": false,
+  "modelThinkingLevels": {
+    "cpa/gemini-4-neon": "xhigh",
+    "cpa/gemini-4-carbon": "high",
+    "cpa/gemini-helium": "xhigh",
+    "cpa/gemini-4-hydrogen": "xhigh",
+    "qwen-token-plan-individual-cn/qwen3.8-max": "xhigh",
+    "qwen-token-plan-individual-cn/qwen4-max": "xhigh",
+    "qwen-token-plan-individual-cn/deepseek-v4-pro": "max"
+  },
+  "extensionChangelogVersions": {
+    "{\"source\":\"npm:@tmustier/pi-usage-extension\",\"scope\":\"user\"}": "0.10.2"
+  }
+}

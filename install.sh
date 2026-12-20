@@ -47,9 +47,10 @@ Usage:
 Targets:
   Default:     Shared skills (skills/* -> ~/.agents/skills)
   Optional:    Pi (--pi):
-                 skills-pi/*      -> ~/.pi/agent/skills
-                 extensions-pi/*  -> ~/.pi/agent/extensions
-                 AGENTS/*         -> ~/.pi/agent/
+                 skills-pi/*                      -> ~/.pi/agent/skills
+                 extensions-pi/*                  -> ~/.pi/agent/extensions
+                 AGENTS/*                         -> ~/.pi/agent/
+                 examples/config/pi.settings.json -> ~/.pi/agent/settings.json
 
 Options:
   --pi                            Also install optional Pi components
@@ -312,23 +313,34 @@ count_entries() {
                 fi
             done
             ;;
+        pi-settings)
+            if [ -f "$SOURCE_ROOT/examples/config/pi.settings.json" ]; then
+                count=1
+            fi
+            ;;
     esac
     printf '%s\n' "$count"
 }
 
 select_targets_interactively() {
-    local shared_n pi_skills_n pi_exts_n pi_agents_n
+    local shared_n pi_skills_n pi_exts_n pi_agents_n pi_settings_n pi_label
     shared_n=$(count_entries skills)
     pi_skills_n=$(count_entries skills-pi)
     pi_exts_n=$(count_entries extensions-pi)
     pi_agents_n=$(count_entries agents)
+    pi_settings_n=$(count_entries pi-settings)
+
+    pi_label="skills-pi/* ($pi_skills_n), extensions-pi/* ($pi_exts_n), AGENTS/* ($pi_agents_n)"
+    if [ "$pi_settings_n" -gt 0 ]; then
+        pi_label="$pi_label, settings.json"
+    fi
 
     MENU_TITLE="Choose components to install"
     MENU_HINT="↑/↓ or j/k move · Space toggle · Enter continue · q cancel"
     MENU_ALLOW_EMPTY=0
     MENU_LABELS=(
         "Shared skills  ${DIM}skills/* ($shared_n) -> $SKILLS_DIR${RESET}"
-        "Pi (optional)  ${DIM}skills-pi/* ($pi_skills_n), extensions-pi/* ($pi_exts_n), AGENTS/* ($pi_agents_n) -> $PI_DIR${RESET}"
+        "Pi (optional)  ${DIM}$pi_label -> $PI_DIR${RESET}"
     )
     MENU_SELECTED=("$INSTALL_SHARED" "$INSTALL_PI")
     if ! menu_run; then
@@ -458,6 +470,10 @@ build_plan() {
             name=${entry##*/}
             add_plan_item "file" "$entry" "$PI_DIR/$name"
         done
+
+        if [ -f "$SOURCE_ROOT/examples/config/pi.settings.json" ]; then
+            add_plan_item "file" "$SOURCE_ROOT/examples/config/pi.settings.json" "$PI_DIR/settings.json"
+        fi
     fi
 }
 
@@ -486,6 +502,9 @@ print_preview() {
         printf '    • Pi skills     -> %s/skills\n' "$PI_DIR"
         printf '    • Pi extensions -> %s/extensions\n' "$PI_DIR"
         printf '    • Pi AGENTS/*   -> %s/\n' "$PI_DIR"
+        if [ -f "$SOURCE_ROOT/examples/config/pi.settings.json" ]; then
+            printf '    • Pi settings   -> %s/settings.json\n' "$PI_DIR"
+        fi
     fi
     printf '  Summary: %s total (%s new, %s overwrite, %s unchanged)\n' \
         "${#PLAN_DESTS[@]}" "$new_count" "$overwrite_count" "$unchanged_count"
