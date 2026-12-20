@@ -21,16 +21,17 @@ Start each new child with a fresh conversation. It loads its own project instruc
 not the parent's conversation. Supply the task, relevant paths, constraints, and any findings it
 needs; keep the handoff focused rather than copying the parent transcript.
 
-Use a matching `<name>` for `job_start.name`, `--agent-name`, and `--session-id "$PI_SESSION_ID.<name>"`
-so the agent name, job name, and tmux window name stay identical. `<name>` must contain no
-whitespace and end with a letter or digit.
+Use a matching `<name>` for `job_start.name` and `--agent-name` so the agent name, job name, and
+tmux window name stay identical. `<name>` must contain no whitespace and end with a letter or digit.
+Pass `--no-session` by default so subagent conversations do not pollute `pi -c` in the parent's
+working directory.
 
 ```
 job_start
   name:    review
   pty:     true
   sandbox: {"dangerouslySkipSandbox": true}
-  command: pi --session-id "$PI_SESSION_ID.review" --agent-name review --model "$PI_PROVIDER/$PI_MODEL" --thinking "$PI_REASONING_LEVEL" --permissions read-only --reviewer deny "You are a subagent; do not spawn subagents. Do not send routine progress updates; use agent_send to contact your parent only when blocked, needing a decision, or reporting final findings. Rename yourself with agent_rename when your task or phase changes and a clearer name helps. After sending your final report: if schedule_task is available, schedule a 5m prompt task to call agent_kill (cancel it if a follow-up arrives, then reschedule 5m after finishing); otherwise call agent_kill immediately. Task: review the unstaged changes in src/ for correctness. Do not edit files. Return concrete findings with file:line evidence."
+  command: pi --no-session --agent-name review --model "$PI_PROVIDER/$PI_MODEL" --thinking "$PI_REASONING_LEVEL" --permissions read-only --reviewer deny "You are a subagent; do not spawn subagents. Do not send routine progress updates; use agent_send to contact your parent only when blocked, needing a decision, or reporting final findings. Rename yourself with agent_rename when your task or phase changes and a clearer name helps. After sending your final report: if schedule_task is available, schedule a 5m prompt task to call agent_kill (cancel it if a follow-up arrives, then reschedule 5m after finishing); otherwise call agent_kill immediately. Task: review the unstaged changes in src/ for correctness. Do not edit files. Return concrete findings with file:line evidence."
 ```
 
 `--model` and `--thinking` keep the child on your current model and effort; change them to give the
@@ -80,20 +81,12 @@ different directory.
 
 - **While the child is still running or within its 5-minute post-report window**: send follow-up
   instructions directly via `agent_send` (check `agent_list` if unsure whether it is still online).
-- **After the child has exited**: start a new `job_start` (`pty: true`) with the exact same
-  `--session-id` and `--agent-name` to resume its focused conversation.
-
-```
-job_start
-  name:    review
-  pty:     true
-  sandbox: {"dangerouslySkipSandbox": true}
-  command: pi --session-id "$PI_SESSION_ID.review" --agent-name review --permissions read-only --reviewer deny "You are a subagent; do not spawn subagents. Report final findings via agent_send, then schedule a 5m agent_kill if schedule_task is available or call agent_kill immediately otherwise. Task: also check the tests."
-```
+- **After the child has exited**: with `--no-session`, start a fresh subagent with the needed
+  context. If you anticipate resuming a child after it exits, launch it with
+  `--session-id "$PI_SESSION_ID.<name>"` instead of `--no-session` and reuse that `--session-id`.
 
 ## Parallel and sequential
 
 Issue several `job_start` calls in one message to run children in parallel, giving each a distinct
-`name`, `--agent-name`, and `--session-id`. Keep parallel children read-only or editing disjoint
-files; otherwise run them one at a time. For staged work, read one verdict before starting the
-next.
+`name` and `--agent-name`. Keep parallel children read-only or editing disjoint files; otherwise
+run them one at a time. For staged work, read one verdict before starting the next.
