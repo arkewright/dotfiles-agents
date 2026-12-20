@@ -171,6 +171,19 @@ test("real sandbox", { skip: !hasBwrap }, async (t) => {
 		assert.equal(fetch.report.network.denied.length, 1);
 		const full = await run({ networkAccess: "full" }, `curl -sS -m 5 ${url}`);
 		assert.match(full.out, /secret/);
+
+		// Regression: an oversized XDG_RUNTIME_DIR (>108-byte sun_path) falls back to short /tmp proxy dir instead of EINVAL.
+		const savedRuntime = process.env.XDG_RUNTIME_DIR;
+		const longRuntime = join(base, "very-long-runtime-directory-".repeat(4));
+		mkdirSync(longRuntime, { recursive: true, mode: 0o700 });
+		process.env.XDG_RUNTIME_DIR = longRuntime;
+		try {
+			const longFetch = await run({ networkAccess: "fetch-only" }, `curl -sS -m 5 ${url} 2>&1`);
+			assert.match(longFetch.out, /pi-sandbox fetch-only: 127\.0\.0\.1:\d+ is blocked/);
+		} finally {
+			if (savedRuntime === undefined) delete process.env.XDG_RUNTIME_DIR;
+			else process.env.XDG_RUNTIME_DIR = savedRuntime;
+		}
 	});
 
 	await t.test("processes: visible but not signallable by default; signalling grant; isolation", async (t) => {

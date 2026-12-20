@@ -34,6 +34,12 @@ test("bounded launches, including the pi-subagents skill forms", () => {
 		parse('pi --agent-bus team --agent-name=audit --permissions \'{"writableLocations":["src"]}\' --reviewer=deny "Audit"'),
 		{ cwd: "/work", permissions: '{"writableLocations":["src"]}' },
 	);
+	assert.deepEqual(
+		parse(
+			'pi --no-session --agent-name review --utility-model cpa/fast --utility-thinking low --permissions read-only --reviewer deny "Review"',
+		),
+		{ cwd: "/work", permissions: "read-only" },
+	);
 });
 
 test("anything else is not recognized", () => {

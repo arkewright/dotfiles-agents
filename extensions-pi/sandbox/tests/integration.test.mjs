@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -25,21 +27,34 @@ test("sandboxed bash and job tools through the real pi loader", { skip: !sdkPath
 	const base = mkdtempSync(join(homedir(), ".cache", "pi-sandbox-integration-"));
 	const cwd = join(base, "project");
 	const agentDir = join(base, "agent");
+	const tmuxSocket = `pi-sandbox-int-${randomBytes(4).toString("hex")}`;
 	mkdirSync(cwd);
 	mkdirSync(agentDir);
 	mkdirSync(join(base, "scratch"));
-	const saved = Object.fromEntries(["XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "PI_SCRATCHPAD_DIR", "LC_ALL"].map((k) => [k, process.env[k]]));
+	const saved = Object.fromEntries(
+		["XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "PI_SCRATCHPAD_DIR", "LC_ALL", "PI_JOBS_TMUX_SOCKET", "TMUX", "TMUX_PANE"].map((k) => [
+			k,
+			process.env[k],
+		]),
+	);
 	Object.assign(process.env, {
 		XDG_RUNTIME_DIR: base,
 		XDG_CACHE_HOME: join(base, "cache"),
 		PI_SCRATCHPAD_DIR: join(base, "scratch"),
+		PI_JOBS_TMUX_SOCKET: tmuxSocket,
 		LC_ALL: "C",
 	});
+	delete process.env.TMUX;
+	delete process.env.TMUX_PANE;
 	const { registry } = await import("../../jobs/jobs.ts");
 
 	let session;
 	t.after(() => {
 		session?.dispose?.();
+		registry.onExit();
+		try {
+			execFileSync("tmux", ["-L", tmuxSocket, "kill-server"], { stdio: "ignore" });
+		} catch {}
 		for (const [key, value] of Object.entries(saved)) {
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;

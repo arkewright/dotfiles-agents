@@ -105,7 +105,14 @@ const BUILTIN_VALUE_FLAGS = new Set([
 	"-t",
 	"--mode",
 ]);
-const EXTENSION_VALUE_FLAGS = new Set(["--permissions", "--reviewer", "--agent-name", "--agent-bus"]);
+const EXTENSION_VALUE_FLAGS = new Set([
+	"--permissions",
+	"--reviewer",
+	"--agent-name",
+	"--agent-bus",
+	"--utility-model",
+	"--utility-thinking",
+]);
 const SWITCH_FLAGS = new Set(["-p", "--print", "--no-session"]);
 /** Values pi interprets as access or mode; these must be literal. */
 const LITERAL_FLAGS = new Set(["--permissions", "--reviewer", "--mode", "--tools", "-t"]);

@@ -27,7 +27,7 @@ class MarkedCall implements Component {
 	mark: string | undefined;
 
 	render(width: number): string[] {
-		const lines = this.inner?.render(width) ?? [];
+		const lines = [...(this.inner?.render(width) ?? [])];
 		return this.mark ? [...lines, truncateToWidth(this.mark, width)] : lines;
 	}
 

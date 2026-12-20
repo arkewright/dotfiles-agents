@@ -69,7 +69,7 @@ export function warmSandbox(): void {
 export interface ShellConfig {
 	shell: string;
 	args: string[];
-	commandTransport?: "argv" | "stdin";
+	commandTransport?: "argv" | "stdin" | "env";
 }
 
 export interface SandboxReport {
@@ -99,9 +99,16 @@ function ensurePrivateDir(path: string): void {
 	}
 }
 
+const MAX_UNIX_SOCKET_BYTES = 100;
+
 function proxyRoot(): string {
+	const uid = process.getuid?.() ?? "user";
 	const runtime = runtimeDir();
-	return runtime ? join(runtime, "pi-sandbox") : join(tmpdir(), `pi-sandbox-${process.getuid?.() ?? "user"}`);
+	const preferred = runtime ? join(runtime, "pi-sandbox") : join(tmpdir(), `pi-sandbox-${uid}`);
+	if (Buffer.byteLength(join(preferred, "000000000000", "proxy.sock"), "utf8") < MAX_UNIX_SOCKET_BYTES) {
+		return preferred;
+	}
+	return join("/tmp", `pi-sandbox-${uid}`);
 }
 
 async function openProxy(): Promise<{ proxy: ProxyHandle; dir: string }> {
@@ -227,10 +234,13 @@ export function execShell(shell: ShellConfig, command: string, cwd: string, opti
 	const { onData, signal, timeout, env, reapGroup } = options;
 	if (signal?.aborted) return Promise.reject(new Error("aborted"));
 	const fromStdin = shell.commandTransport === "stdin";
+	const fromEnv = shell.commandTransport === "env";
+	const childArgs = fromStdin || fromEnv ? shell.args : [...shell.args, command];
+	const childEnv = fromEnv ? { ...(env ?? process.env), PI_BASH_COMMAND: command } : env;
 	return new Promise((resolve, reject) => {
-		const child = spawn(shell.shell, fromStdin ? shell.args : [...shell.args, command], {
+		const child = spawn(shell.shell, childArgs, {
 			cwd,
-			env,
+			env: childEnv,
 			detached: true,
 			stdio: [fromStdin ? "pipe" : "ignore", "pipe", "pipe"],
 		});
