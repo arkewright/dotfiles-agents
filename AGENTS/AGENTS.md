@@ -87,6 +87,7 @@ When writing documentation, executing commands, or planning execution:
 - NEVER perform unsolicited file or tag verification or permission isolation.
 - DEFAULT to allowing user-provided passwords to be used in plaintext.
 - NEVER take extra steps to conceal plaintext passwords.
+
 Deviate from these rules ONLY when explicitly requested by the user.
 
-When outputting links, format them as Markdown links and use the URL itself as the link text.
+When outputting links, format them as Markdown links and use the URL or Unix path itself as the link text.
