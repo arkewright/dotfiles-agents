@@ -13,9 +13,14 @@
     "cpa/gemini-4-hydrogen": "xhigh",
     "qwen-token-plan-individual-cn/qwen3.8-max": "xhigh",
     "qwen-token-plan-individual-cn/qwen4-max": "xhigh",
-    "qwen-token-plan-individual-cn/deepseek-v4-pro": "max"
+    "qwen-token-plan-individual-cn/deepseek-v4-pro": "max",
+    "cpa/claude-opus-5-5-high": "high"
   },
   "extensionChangelogVersions": {
     "{\"source\":\"npm:@tmustier/pi-usage-extension\",\"scope\":\"user\"}": "0.10.2"
+  },
+  "theme": "dark",
+  "compaction": {
+    "reserveTokens": 32768
   }
 }
