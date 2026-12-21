@@ -240,6 +240,11 @@ describe("parseRecapResponse & JSONL recap cache", () => {
 			{ name: "Worktree Setup", description: "Created isolated git worktree." },
 		);
 
+		assert.deepEqual(
+			parseRecapResponse("<name>Multiline Desc</name>\n<description>\n  First line\twith tab.\n\n  Second line. \n</description>"),
+			{ name: "Multiline Desc", description: "First line with tab.\nSecond line." },
+		);
+
 		assert.equal(parseRecapResponse("<name>   </name><description>x</description>"), undefined);
 	});
 

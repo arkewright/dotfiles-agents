@@ -167,7 +167,7 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 					timer.unref?.();
 				},
 			});
-		});
+		}, previousFactory);
 
 		ctx.ui.setEditorComponent(wrappedFactory);
 	}

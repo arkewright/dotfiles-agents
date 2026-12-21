@@ -48,6 +48,7 @@ export {
 	type RecapRecord,
 	readRecapDescriptionFromFile,
 	retainConversationFromEnd,
+	sanitizeDescription,
 	sanitizeSingleLine,
 	sliceTextFromEndToTokenBudget,
 } from "./recap.ts";

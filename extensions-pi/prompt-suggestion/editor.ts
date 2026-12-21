@@ -10,6 +10,7 @@ import type { KeybindingsManager } from "@earendil-works/pi-coding-agent";
 
 export const WRAPPED_EDITOR_FACTORY = Symbol.for("pi.prompt-suggestion.wrappedFactory");
 export const DECORATED_EDITOR = Symbol.for("pi.prompt-suggestion.decoratedEditor");
+const RECAP_FACTORY_TAG = Symbol.for("pi.recap.wrappedEditorFactory");
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -43,11 +44,18 @@ export function isWrappedEditorFactory(factory: unknown): boolean {
 	return typeof factory === "function" && Boolean((factory as { [WRAPPED_EDITOR_FACTORY]?: boolean })[WRAPPED_EDITOR_FACTORY]);
 }
 
-export function markWrappedEditorFactory<T extends EditorFactory>(factory: T): T {
+export function markWrappedEditorFactory<T extends EditorFactory>(factory: T, previousFactory?: unknown): T {
 	Object.defineProperty(factory, WRAPPED_EDITOR_FACTORY, {
 		value: true,
 		configurable: true,
 	});
+	const recapTag = (previousFactory as { [RECAP_FACTORY_TAG]?: unknown } | undefined)?.[RECAP_FACTORY_TAG];
+	if (recapTag !== undefined) {
+		Object.defineProperty(factory, RECAP_FACTORY_TAG, {
+			value: recapTag,
+			configurable: true,
+		});
+	}
 	return factory;
 }
 
@@ -79,21 +87,28 @@ export function decorateEditorWithPlaceholder<TEditor extends DecoratableEditor>
 	const origHandleInput = base.handleInput.bind(base);
 	const origRender = base.render.bind(base);
 
-	// Intercept `onSubmit` via property descriptor because InteractiveMode assigns
-	// `newEditor.onSubmit = this.defaultEditor.onSubmit` after calling the editor factory.
-	let downstreamOnSubmit = base.onSubmit;
+	// Intercept `onSubmit` via chained property descriptor because InteractiveMode assigns
+	// `newEditor.onSubmit = this.defaultEditor.onSubmit` after calling the editor factory,
+	// and sibling extensions (such as `recap`) may already own an `onSubmit` descriptor.
+	const prevDesc = Object.getOwnPropertyDescriptor(base, "onSubmit");
+	let fallbackDownstream = prevDesc && "value" in prevDesc ? prevDesc.value : base.onSubmit;
 	Object.defineProperty(base, "onSubmit", {
 		configurable: true,
 		enumerable: true,
 		get() {
-			if (!downstreamOnSubmit) return undefined;
+			const currentDownstream = prevDesc?.get ? prevDesc.get.call(base) : fallbackDownstream;
+			if (!currentDownstream) return undefined;
 			return (text: string) => {
 				options.onSubmit?.(text);
-				return downstreamOnSubmit?.(text);
+				return currentDownstream(text);
 			};
 		},
 		set(fn: ((text: string) => void) | undefined) {
-			downstreamOnSubmit = fn;
+			if (prevDesc?.set) {
+				prevDesc.set.call(base, fn);
+			} else {
+				fallbackDownstream = fn;
+			}
 		},
 	});
 

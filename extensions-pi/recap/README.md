@@ -36,7 +36,8 @@ Summarizes a Pi session's pure user/assistant conversation into a concise sessio
   colliding with the left working indicator or centered `↑ N more` scroll label.
 - **`/resume` page**: intercepts `/resume` and `app.session.resume` to open an enhanced session
   selector with a `ctrl+o desc (off|on)` option (default `off`). Toggling `desc (on)` displays each
-  session's recap description underneath its row; search also matches descriptions.
+  session's recap description word-wrapped across multiple lines underneath its row (with
+  line-budgeted viewport scrolling); search also matches descriptions.
 
 ## Commands
 

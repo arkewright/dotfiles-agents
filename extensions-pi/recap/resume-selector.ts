@@ -33,8 +33,9 @@ import {
 	Text,
 	truncateToWidth,
 	visibleWidth,
+	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { getLatestRecap, RecapDescriptionCache, sanitizeSingleLine } from "./recap.ts";
+import { getLatestRecap, RecapDescriptionCache, sanitizeDescription, sanitizeSingleLine } from "./recap.ts";
 
 export interface RecapSessionInfo extends SessionInfo {
 	description?: string;
@@ -592,6 +593,8 @@ export class RecapSessionList implements Focusable {
 	private showDescription = false; // Default off
 	private confirmingDeletePath: string | null = null;
 	private readonly currentSessionPathKey: string | undefined;
+	private readonly getTerminalRows?: () => number | undefined;
+	private lastRenderedItemCount: number | undefined;
 
 	onSelect?: (sessionPath: string) => void;
 	onCancel?: () => void;
@@ -622,6 +625,7 @@ export class RecapSessionList implements Focusable {
 		theme: Theme,
 		keybindings: KeybindingsManager,
 		currentSessionFilePath?: string,
+		getTerminalRows?: () => number | undefined,
 	) {
 		this.allSessions = sessions;
 		this.searchInput = new Input();
@@ -631,6 +635,7 @@ export class RecapSessionList implements Focusable {
 		this.theme = theme;
 		this.keybindings = keybindings;
 		this.currentSessionPathKey = currentSessionFilePath ? getSessionPathKey(currentSessionFilePath) : undefined;
+		this.getTerminalRows = getTerminalRows;
 		this.filterSessions("");
 
 		this.searchInput.onSubmit = () => {
@@ -647,6 +652,7 @@ export class RecapSessionList implements Focusable {
 
 	setShowDescription(show: boolean): void {
 		this.showDescription = show;
+		this.lastRenderedItemCount = undefined;
 		this.onToggleDescription?.(this.showDescription);
 	}
 
@@ -654,8 +660,9 @@ export class RecapSessionList implements Focusable {
 		return this.filteredSessions[this.selectedIndex]?.session.path;
 	}
 
-	private get maxVisible(): number {
-		return this.showDescription ? 6 : 10;
+	private get pageStep(): number {
+		if (!this.showDescription) return 10;
+		return Math.max(1, this.lastRenderedItemCount ?? 6);
 	}
 
 	setSortMode(sortMode: SortMode): void {
@@ -749,9 +756,102 @@ export class RecapSessionList implements Focusable {
 		return parts.join("") + ownContinuation;
 	}
 
+	private renderSessionItem(index: number, width: number, maxDescLines: number): string[] {
+		const theme = this.theme;
+		const node = this.filteredSessions[index]!;
+		const session = node.session;
+		const isSelected = index === this.selectedIndex;
+		const isConfirmingDelete = session.path === this.confirmingDeletePath;
+		const isCurrent = this.isCurrentSessionPath(session.path);
+
+		const prefix = this.buildTreePrefix(node);
+		const hasName = Boolean(session.name);
+		const displayText = session.name ?? session.firstMessage;
+		const normalizedMessage = sanitizeSingleLine(displayText);
+
+		const age = formatSessionDate(session.modified);
+		const msgCount = String(session.messageCount);
+		let rightPart = `${msgCount} ${age}`;
+		if (this.showCwd && session.cwd) {
+			rightPart = `${shortenHomePath(session.cwd)} ${rightPart}`;
+		}
+		if (this.showPath) {
+			rightPart = `${shortenHomePath(session.path)} ${rightPart}`;
+		}
+
+		const cursor = isSelected ? theme.fg("accent", "› ") : "  ";
+		const prefixWidth = visibleWidth(prefix);
+		const rightWidth = visibleWidth(rightPart) + 2;
+		const availableForMsg = width - 2 - prefixWidth - rightWidth;
+		const truncatedMsg = truncateToWidth(normalizedMessage, Math.max(10, availableForMsg), "…");
+
+		let styledMsg = truncatedMsg;
+		if (isConfirmingDelete) {
+			styledMsg = theme.fg("error", truncatedMsg);
+		} else if (isCurrent) {
+			styledMsg = theme.fg("accent", truncatedMsg);
+		} else if (hasName) {
+			styledMsg = theme.fg("warning", truncatedMsg);
+		}
+		if (isSelected) {
+			styledMsg = theme.bold(styledMsg);
+		}
+
+		const leftPart = cursor + theme.fg("dim", prefix) + styledMsg;
+		const leftWidth = visibleWidth(leftPart);
+		const spacing = Math.max(1, width - leftWidth - visibleWidth(rightPart));
+		const styledRight = theme.fg(isConfirmingDelete ? "error" : "dim", rightPart);
+		let titleLine = leftPart + " ".repeat(spacing) + styledRight;
+		if (isSelected) {
+			titleLine = theme.bg("selectedBg", titleLine);
+		}
+
+		const itemLines = [truncateToWidth(titleLine, width)];
+
+		if (this.showDescription && session.description) {
+			const cleanDesc = sanitizeDescription(session.description);
+			if (cleanDesc) {
+				const descTreePrefix = this.buildDescriptionTreePrefix(node);
+				const prefixText = "  " + (descTreePrefix ? theme.fg("dim", descTreePrefix) : "");
+				const indentWidth = 2 + visibleWidth(descTreePrefix);
+
+				if (indentWidth >= width) {
+					const narrowLine = isSelected ? theme.bg("selectedBg", prefixText) : prefixText;
+					itemLines.push(truncateToWidth(narrowLine, width, ""));
+				} else {
+					const rightMargin = width - indentWidth > 6 ? 2 : 0;
+					const availableForDesc = Math.max(1, width - indentWidth - rightMargin);
+					let wrappedLines = wrapTextWithAnsi(cleanDesc, availableForDesc);
+					if (wrappedLines.length > maxDescLines) {
+						const capped = wrappedLines.slice(0, maxDescLines);
+						const lastIdx = maxDescLines - 1;
+						capped[lastIdx] = truncateToWidth(`${capped[lastIdx] ?? ""}…`, availableForDesc, "…");
+						wrappedLines = capped;
+					}
+					for (const rawLine of wrappedLines) {
+						const fitted =
+							visibleWidth(rawLine) > availableForDesc
+								? truncateToWidth(rawLine, availableForDesc, "…")
+								: rawLine;
+						const descLeft = prefixText + theme.fg("muted", fitted);
+						const descPad = " ".repeat(Math.max(0, width - visibleWidth(descLeft)));
+						let descLine = descLeft + descPad;
+						if (isSelected) {
+							descLine = theme.bg("selectedBg", descLine);
+						}
+						itemLines.push(truncateToWidth(descLine, width, ""));
+					}
+				}
+			}
+		}
+
+		return itemLines;
+	}
+
 	invalidate(): void {}
 
 	render(width: number): string[] {
+		if (width <= 0) return [];
 		const theme = this.theme;
 		const kb = this.keybindings;
 		const lines: string[] = [];
@@ -776,83 +876,76 @@ export class RecapSessionList implements Focusable {
 			return lines;
 		}
 
-		const maxVis = this.maxVisible;
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(maxVis / 2), this.filteredSessions.length - maxVis),
-		);
-		const endIndex = Math.min(startIndex + maxVis, this.filteredSessions.length);
+		const total = this.filteredSessions.length;
+		let startIndex: number;
+		let endIndex: number;
 
-		for (let i = startIndex; i < endIndex; i++) {
-			const node = this.filteredSessions[i]!;
-			const session = node.session;
-			const isSelected = i === this.selectedIndex;
-			const isConfirmingDelete = session.path === this.confirmingDeletePath;
-			const isCurrent = this.isCurrentSessionPath(session.path);
-
-			const prefix = this.buildTreePrefix(node);
-			const hasName = Boolean(session.name);
-			const displayText = session.name ?? session.firstMessage;
-			const normalizedMessage = sanitizeSingleLine(displayText);
-
-			const age = formatSessionDate(session.modified);
-			const msgCount = String(session.messageCount);
-			let rightPart = `${msgCount} ${age}`;
-			if (this.showCwd && session.cwd) {
-				rightPart = `${shortenHomePath(session.cwd)} ${rightPart}`;
+		if (!this.showDescription) {
+			const maxVis = 10;
+			startIndex = Math.max(0, Math.min(this.selectedIndex - Math.floor(maxVis / 2), total - maxVis));
+			endIndex = Math.min(startIndex + maxVis, total);
+			this.lastRenderedItemCount = endIndex - startIndex;
+			for (let i = startIndex; i < endIndex; i++) {
+				lines.push(...this.renderSessionItem(i, width, 1));
 			}
-			if (this.showPath) {
-				rightPart = `${shortenHomePath(session.path)} ${rightPart}`;
-			}
-
-			const cursor = isSelected ? theme.fg("accent", "› ") : "  ";
-			const prefixWidth = visibleWidth(prefix);
-			const rightWidth = visibleWidth(rightPart) + 2;
-			const availableForMsg = width - 2 - prefixWidth - rightWidth;
-			const truncatedMsg = truncateToWidth(normalizedMessage, Math.max(10, availableForMsg), "…");
-
-			let styledMsg = truncatedMsg;
-			if (isConfirmingDelete) {
-				styledMsg = theme.fg("error", truncatedMsg);
-			} else if (isCurrent) {
-				styledMsg = theme.fg("accent", truncatedMsg);
-			} else if (hasName) {
-				styledMsg = theme.fg("warning", truncatedMsg);
-			}
-			if (isSelected) {
-				styledMsg = theme.bold(styledMsg);
-			}
-
-			const leftPart = cursor + theme.fg("dim", prefix) + styledMsg;
-			const leftWidth = visibleWidth(leftPart);
-			const spacing = Math.max(1, width - leftWidth - visibleWidth(rightPart));
-			const styledRight = theme.fg(isConfirmingDelete ? "error" : "dim", rightPart);
-			let line = leftPart + " ".repeat(spacing) + styledRight;
-			if (isSelected) {
-				line = theme.bg("selectedBg", line);
-			}
-			lines.push(truncateToWidth(line, width));
-
-			if (this.showDescription && session.description) {
-				const cleanDesc = sanitizeSingleLine(session.description);
-				if (cleanDesc) {
-					const descTreePrefix = this.buildDescriptionTreePrefix(node);
-					const indentWidth = 2 + visibleWidth(descTreePrefix);
-					const availableForDesc = Math.max(10, width - indentWidth - 2);
-					const truncatedDesc = truncateToWidth(cleanDesc, availableForDesc, "…");
-					const descLeft = "  " + theme.fg("dim", descTreePrefix) + theme.fg("muted", truncatedDesc);
-					const descPad = " ".repeat(Math.max(0, width - visibleWidth(descLeft)));
-					let descLine = descLeft + descPad;
-					if (isSelected) {
-						descLine = theme.bg("selectedBg", descLine);
-					}
-					lines.push(truncateToWidth(descLine, width));
+		} else {
+			const rawRows = this.getTerminalRows?.();
+			const terminalRows =
+				typeof rawRows === "number" && Number.isFinite(rawRows) && rawRows > 0 ? Math.floor(rawRows) : 34;
+			// Selector borders, spacers, 3-line header, search input, blank separator, and scroll indicator take ~12 rows.
+			const lineBudget = Math.max(12, terminalRows - 12);
+			const maxDescLines = Math.max(8, lineBudget - 2);
+			const renderedCache = new Map<number, string[]>();
+			const getItemLines = (idx: number): string[] => {
+				let cached = renderedCache.get(idx);
+				if (!cached) {
+					cached = this.renderSessionItem(idx, width, maxDescLines);
+					renderedCache.set(idx, cached);
 				}
+				return cached;
+			};
+
+			const sel = Math.min(Math.max(0, this.selectedIndex), total - 1);
+			startIndex = sel;
+			endIndex = sel + 1;
+			let usedLines = getItemLines(sel).length;
+			let canExpandUp = startIndex > 0;
+			let canExpandDown = endIndex < total;
+			let preferUp = true;
+
+			while (canExpandUp || canExpandDown) {
+				const goUp = canExpandUp && (preferUp || !canExpandDown);
+				if (goUp) {
+					const candidate = getItemLines(startIndex - 1);
+					if (usedLines + candidate.length <= lineBudget) {
+						startIndex--;
+						usedLines += candidate.length;
+						canExpandUp = startIndex > 0;
+					} else {
+						canExpandUp = false;
+					}
+					preferUp = false;
+				} else {
+					const candidate = getItemLines(endIndex);
+					if (usedLines + candidate.length <= lineBudget) {
+						endIndex++;
+						usedLines += candidate.length;
+						canExpandDown = endIndex < total;
+					} else {
+						canExpandDown = false;
+					}
+					preferUp = true;
+				}
+			}
+
+			this.lastRenderedItemCount = endIndex - startIndex;
+			for (let i = startIndex; i < endIndex; i++) {
+				lines.push(...getItemLines(i));
 			}
 		}
 
-		if (startIndex > 0 || endIndex < this.filteredSessions.length) {
-			const scrollText = `  (${this.selectedIndex + 1}/${this.filteredSessions.length})`;
+		if (startIndex > 0 || endIndex < total) {
+			const scrollText = `  (${this.selectedIndex + 1}/${total})`;
 			lines.push(theme.fg("muted", truncateToWidth(scrollText, width, "")));
 		}
 
@@ -942,11 +1035,11 @@ export class RecapSessionList implements Focusable {
 		} else if (this.matchesBinding(keyData, "tui.select.down") || matchesKey(keyData, Key.down)) {
 			this.selectedIndex = Math.min(Math.max(0, this.filteredSessions.length - 1), this.selectedIndex + 1);
 		} else if (this.matchesBinding(keyData, "tui.select.pageUp") || matchesKey(keyData, Key.pageUp)) {
-			this.selectedIndex = Math.max(0, this.selectedIndex - this.maxVisible);
+			this.selectedIndex = Math.max(0, this.selectedIndex - this.pageStep);
 		} else if (this.matchesBinding(keyData, "tui.select.pageDown") || matchesKey(keyData, Key.pageDown)) {
 			this.selectedIndex = Math.min(
 				Math.max(0, this.filteredSessions.length - 1),
-				this.selectedIndex + this.maxVisible,
+				this.selectedIndex + this.pageStep,
 			);
 		} else if (this.matchesBinding(keyData, "tui.select.confirm") || matchesKey(keyData, Key.enter)) {
 			const selected = this.filteredSessions[this.selectedIndex];
@@ -979,6 +1072,7 @@ export interface RecapSessionSelectorOptions {
 	currentSessionFilePath?: string;
 	renameSession?: (sessionFilePath: string, nextName: string) => Promise<void>;
 	showRenameHint?: boolean;
+	getTerminalRows?: () => number | undefined;
 }
 
 export class RecapSessionSelectorComponent extends Container implements Focusable {
@@ -1052,6 +1146,7 @@ export class RecapSessionSelectorComponent extends Container implements Focusabl
 			this.theme,
 			this.keybindings,
 			options.currentSessionFilePath,
+			options.getTerminalRows,
 		);
 		this.buildBaseLayout(this.sessionList);
 
@@ -1422,6 +1517,7 @@ export async function openRecapResumeSelector(
 				keybindings,
 				currentSessionFilePath: currentFile,
 				showRenameHint: true,
+				getTerminalRows: () => tui.terminal?.rows,
 				renameSession: async (sessionFilePath, nextName) => {
 					const clean = nextName.trim();
 					if (!clean) return;
