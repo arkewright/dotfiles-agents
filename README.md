@@ -8,7 +8,7 @@
 git clone https://github.com/arkewright/dotfiles-agents.git && cd dotfiles-agents && ./install.sh
 ```
 
-只装 Pi 全套（专属技能 + 13 个扩展 + `AGENTS.md` / `SYSTEM.md` + `settings.json`）：
+只装 Pi 全套（专属技能 + 14 个扩展 + `AGENTS.md` / `SYSTEM.md` + `settings.json`）：
 
 ```bash
 ./install.sh --only-pi
@@ -91,6 +91,7 @@ git clone https://github.com/arkewright/dotfiles-agents.git && cd dotfiles-agent
   - 完整适配 `compact` / `tree` / `/reload`：目标压缩或切分支期间自动暂停排空并安全排队，结束后按 FIFO 注入新上下文。
 - `utility-model` ⚡——**轻量工具模型配置中心**：独立配置在 `~/.pi/agent/utility-model.json`，`/utility-model` 提供交互式模糊搜索选择器，强约束「全空 `{}`」或「成对 `{ model, thinkingLevel }`」两种合法态（手改缺思考档位会 warning 并置空回退主模型），通过 `pi.events`（`pi.utility-model:get`）供其他扩展零耦合探测。
 - `prompt-suggestion` 💡——**工具模型驱动的下一句输入预测**：当 `utility-model` 已配置时（未配置或置空则完全静默），在 Agent 回复结束（`agent_settled`）后仅抽取纯用户/助手文本对话（剔除工具调用与结果、思考过程等噪音），以无角色扮演的纯指令引导词拼接当前生效 `system_prompt` 请求 `utility-model`（超出上下文窗口时从末尾保留并截断早期记录），将预测的下一句提问渲染为输入框暗色 placeholder，按 `→`（方向右键）一键采纳，并与 `prompt-stash`（`Ctrl+S`）无视加载顺序自动组合。
+- `recap` 🏷️——**会话标题与简介自动提炼**：依赖 `utility-model`（未设置时静默无动作，绝不回退主模型），在会话收到首条/下一条用户指令时自动触发、或随时通过 `/recap` 手动刷新；仅提取纯对话（用户指令与助手回复文本，剔除思考过程与工具调用/结果），以无角色设定的直接指令拼接当前会话 `system prompt`，超上下文时从尾部保留最新对话；会话名嵌在输入框右上角边框（生成中展示 `⠹ Recaping` 动画，与 `prompt-stash`、`prompt-suggestion` 无缝叠加），并在 `/resume` 页面提供 `ctrl+o desc (off|on)`（默认关闭）按需展开会话简介与全文检索。
 - `pi-subagents` 🦾（`skills-pi/`）——基于 `jobs(pty: true)` + `agent-bus` 的**交互式 tmux 多智能体编排**：子 agent 以 `--no-session` 启动完整实时 Pi TUI，人类随时 `tmux attach` 旁观或接管；非必要不打扰，阻塞/汇总时用 `agent_send` 汇报、按需 `agent_rename` 同步窗口名；汇报完若装有 `schedule_task`（如 `pi-scheduler`）则定时 5 分钟后自动 `agent_kill`（期间可随时追问续命），否则立即优雅退出。
 - `pi-docs` 📖（`skills-pi/`）——按需定位并阅读本地 Pi 文档与示例源码，让精简后的 `SYSTEM.md` 依然能准确回答 Pi 扩展/SDK/TUI 相关问题。
 - `sandbox` 🛡️——启用 `--enable-sandbox` 后以 **bubblewrap + Landlock** 按声明权限隔离 `bash` 与 `job_start`，并在本地扩展支持：识别带 `--agent-name`/`--agent-bus` 和显式 `--reviewer deny` 的交互式子 agent；`read-only` 下放行 `job_rename`、`agent_*` 与会话级非 shell 的 `schedule_task`（继续拦截 `shell`/`global`/`cwd` 越权）。
@@ -115,6 +116,7 @@ cd extensions-pi/jobs && just test
 cd extensions-pi/agent-bus && just test
 cd extensions-pi/utility-model && just test
 cd extensions-pi/prompt-suggestion && just test
+cd extensions-pi/recap && just test
 ```
 
 ## 轶事 🔍

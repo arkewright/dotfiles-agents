@@ -1,0 +1,52 @@
+# Dev tasks for the recap extension. Runtime loading is done by pi itself (jiti);
+# these recipes only serve editors, type checking, and tests.
+
+# Symlink the host-provided packages into node_modules so tsc/tsserver can resolve imports.
+link:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{justfile_directory()}}"
+    rm -rf node_modules
+    mkdir -p node_modules/@earendil-works node_modules/@types
+    if [ -f "$HOME/.pi/agent/install/current-version" ]; then
+        version="$(cat "$HOME/.pi/agent/install/current-version")"
+        modules="$HOME/.pi/agent/install/releases/$version/node_modules"
+        for pkg in pi-coding-agent pi-agent-core pi-tui pi-ai; do
+            ln -s "$modules/@earendil-works/$pkg" "node_modules/@earendil-works/$pkg"
+        done
+        ln -s "$modules/typebox" node_modules/typebox
+        ln -s "$modules/@types/node" node_modules/@types/node
+        echo "linked node_modules -> $modules"
+    elif [ -d "/usr/lib/node_modules/pi/packages" ]; then
+        pi_root="/usr/lib/node_modules/pi"
+        ln -s "$pi_root/packages/coding-agent" node_modules/@earendil-works/pi-coding-agent
+        ln -s "$pi_root/packages/agent" node_modules/@earendil-works/pi-agent-core
+        ln -s "$pi_root/packages/tui" node_modules/@earendil-works/pi-tui
+        ln -s "$pi_root/packages/ai" node_modules/@earendil-works/pi-ai
+        ln -s "$pi_root/node_modules/typebox" node_modules/typebox
+        ln -s "$pi_root/node_modules/@types/node" node_modules/@types/node
+        echo "linked node_modules -> $pi_root"
+    else
+        echo "Could not locate Pi installation" >&2
+        exit 1
+    fi
+
+# Type check with no emit. The first run may download typescript.
+check:
+    npx -y -p typescript tsc --noEmit -p "{{justfile_directory()}}"
+
+# Run unit tests plus the Pi loader integration test when Pi SDK is available.
+test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{justfile_directory()}}"
+    sdk="${PI_SDK_PATH:-}"
+    if [ -z "$sdk" ] && [ -f "$HOME/.pi/agent/install/current-version" ]; then
+        version="$(cat "$HOME/.pi/agent/install/current-version")"
+        candidate="$HOME/.pi/agent/install/releases/$version/node_modules/@earendil-works/pi-coding-agent/dist/index.js"
+        [ -f "$candidate" ] && sdk="$candidate"
+    fi
+    if [ -z "$sdk" ] && [ -f "/usr/lib/node_modules/pi/packages/coding-agent/dist/index.js" ]; then
+        sdk="/usr/lib/node_modules/pi/packages/coding-agent/dist/index.js"
+    fi
+    PI_SDK_PATH="$sdk" node --import ./tests/pi-loader.mjs --test tests/*.test.mjs
