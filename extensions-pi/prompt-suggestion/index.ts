@@ -65,9 +65,14 @@ interface UtilityModelProviderLite {
 
 function findUtilityModel(pi: ExtensionAPI): UtilityModelProviderLite | undefined {
 	let found: UtilityModelProviderLite | undefined;
-	pi.events?.emit(UTILITY_MODEL_CHANNEL, (provider: UtilityModelProviderLite) => {
-		found = provider;
-	});
+	try {
+		pi.events?.emit(UTILITY_MODEL_CHANNEL, (provider: UtilityModelProviderLite) => {
+			found = provider;
+		});
+	} catch {
+		// Stale ExtensionAPI after /reload or session replacement.
+		return undefined;
+	}
 	return found;
 }
 
@@ -92,7 +97,16 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 	let currentSuggestion: string | undefined;
 	let requestVersion = 0;
 	let inFlightController: AbortController | undefined;
+	let slashCheckTimer: ReturnType<typeof setTimeout> | undefined;
 	let activeTui: TUI | undefined;
+	let disposed = false;
+
+	function clearSlashCheckTimer(): void {
+		if (slashCheckTimer !== undefined) {
+			clearTimeout(slashCheckTimer);
+			slashCheckTimer = undefined;
+		}
+	}
 
 	function requestRenderSafe(): void {
 		try {
@@ -104,6 +118,7 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 
 	function cancelPendingAndClear(requestRender = true): void {
 		requestVersion++;
+		clearSlashCheckTimer();
 		if (inFlightController) {
 			inFlightController.abort();
 			inFlightController = undefined;
@@ -116,16 +131,27 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 	}
 
 	function clearIfUtilityModelUnset(): void {
+		if (disposed) return;
 		const provider = findUtilityModel(pi);
-		const config = provider?.getConfig();
+		let config: { model?: string; thinkingLevel?: string } | undefined;
+		try {
+			config = provider?.getConfig();
+		} catch {
+			return;
+		}
 		if (!config?.model || !config?.thinkingLevel) {
 			cancelPendingAndClear();
 		}
 	}
 
 	function ensureEditorInstalled(ctx: ExtensionContext): void {
-		if (!isTuiContext(ctx)) return;
-		const previousFactory = ctx.ui.getEditorComponent();
+		if (disposed || !isTuiContext(ctx)) return;
+		let previousFactory: ReturnType<typeof ctx.ui.getEditorComponent>;
+		try {
+			previousFactory = ctx.ui.getEditorComponent();
+		} catch {
+			return;
+		}
 		if (isWrappedEditorFactory(previousFactory)) return;
 
 		const wrappedFactory = markWrappedEditorFactory((tui, editorTheme, keybindings) => {
@@ -155,6 +181,7 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 				requestRender: () => tui.requestRender(),
 				getTerminalRows: () => tui.terminal?.rows,
 				onSubmit: (text) => {
+					if (disposed) return;
 					const trimmed = text.trim();
 					if (!trimmed) return;
 					if (!trimmed.startsWith("/")) {
@@ -163,31 +190,44 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 					}
 					// Slash commands bypass the `input` event; re-check utility-model config on next tick
 					// so `/utility-model clear` immediately drops any lingering placeholder.
-					const timer = setTimeout(clearIfUtilityModelUnset, 0);
-					timer.unref?.();
+					clearSlashCheckTimer();
+					slashCheckTimer = setTimeout(() => {
+						slashCheckTimer = undefined;
+						if (disposed) return;
+						clearIfUtilityModelUnset();
+					}, 0);
+					slashCheckTimer.unref?.();
 				},
 			});
 		}, previousFactory);
 
-		ctx.ui.setEditorComponent(wrappedFactory);
+		try {
+			ctx.ui.setEditorComponent(wrappedFactory);
+		} catch {
+			// Stale context after reload or session replacement.
+		}
 	}
 
 	pi.on("session_start", (_event, ctx) => {
+		disposed = false;
 		cancelPendingAndClear(false);
 		if (!isTuiContext(ctx)) return;
 		ensureEditorInstalled(ctx);
 		// Re-check after all synchronous `session_start` handlers complete in case a sibling
 		// extension loaded later in `readdirSync` order (such as `prompt-stash`) replaced the editor.
 		queueMicrotask(() => {
+			if (disposed) return;
 			ensureEditorInstalled(ctx);
 		});
 	});
 
 	pi.on("resources_discover", (_event, ctx) => {
+		if (disposed) return;
 		ensureEditorInstalled(ctx);
 	});
 
 	pi.on("ui_prompt_end", () => {
+		if (disposed) return;
 		// Interactive `/utility-model` picker may have cleared the utility model.
 		clearIfUtilityModelUnset();
 	});
@@ -223,12 +263,13 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", () => {
+		disposed = true;
 		cancelPendingAndClear(false);
 		activeTui = undefined;
 	});
 
 	pi.on("agent_settled", (event, ctx) => {
-		if (!isTuiContext(ctx)) return;
+		if (disposed || !isTuiContext(ctx)) return;
 		if (event.aborted) {
 			cancelPendingAndClear();
 			return;
@@ -271,9 +312,14 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 				fallbackToMain: false,
 			})
 			.then((result) => {
-				if (!result || version !== requestVersion || controller.signal.aborted) return;
+				if (disposed || !result || version !== requestVersion || controller.signal.aborted) return;
 				if (!isTuiContext(ctx) || !isIdleSafe(ctx)) return;
-				const latestConfig = provider.getConfig();
+				let latestConfig: { model?: string; thinkingLevel?: string };
+				try {
+					latestConfig = provider.getConfig();
+				} catch {
+					return;
+				}
 				if (!latestConfig.model || !latestConfig.thinkingLevel) return;
 				const suggestion = cleanSuggestionText(result.text);
 				if (!suggestion) return;

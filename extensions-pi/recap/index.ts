@@ -97,9 +97,13 @@ const ownerRegistry: { current?: OwnerSlot } = {};
 
 function findUtilityModel(pi: ExtensionAPI): UtilityModelProviderLite | undefined {
 	let found: UtilityModelProviderLite | undefined;
-	pi.events?.emit(UTILITY_MODEL_CHANNEL, (provider: UtilityModelProviderLite) => {
-		found = provider;
-	});
+	try {
+		pi.events?.emit(UTILITY_MODEL_CHANNEL, (provider: UtilityModelProviderLite) => {
+			found = provider;
+		});
+	} catch {
+		return undefined;
+	}
 	return found;
 }
 

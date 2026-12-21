@@ -133,8 +133,15 @@ export default function utilityModelExtension(pi: ExtensionAPI): void {
 
 	function currentFlags(): UtilityModelFlagValues | undefined {
 		if (flagsClearedByCommand) return undefined;
-		const model = pi.getFlag(UTILITY_MODEL_FLAG);
-		const thinkingLevel = pi.getFlag(UTILITY_THINKING_FLAG);
+		let model: string | boolean | undefined;
+		let thinkingLevel: string | boolean | undefined;
+		try {
+			model = pi.getFlag(UTILITY_MODEL_FLAG);
+			thinkingLevel = pi.getFlag(UTILITY_THINKING_FLAG);
+		} catch {
+			// Stale ExtensionAPI after /reload or session replacement.
+			return undefined;
+		}
 		if (model === undefined && thinkingLevel === undefined) return undefined;
 		return { model, thinkingLevel };
 	}

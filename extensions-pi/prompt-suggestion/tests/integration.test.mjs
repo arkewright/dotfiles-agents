@@ -511,6 +511,17 @@ test("prompt-suggestion end-to-end with real utility-model and prompt-stash", { 
 		() => !/placeholder before clear/.test(tui.stripTerminalSequences(harness.editor.render(60).join("\n"))),
 	);
 
+	// 6a. Regression: submitting `/reload` immediately followed by `session.reload()` must NOT throw
+	// `This extension ctx is stale after session replacement or reload` when the 0ms timer phase drains.
+	const stalePreReloadEditor = harness.editor;
+	stalePreReloadEditor.onSubmit("/reload");
+	await new Promise((r) => process.nextTick(r));
+	await session.reload();
+	await new Promise((r) => setTimeout(r, 25));
+	// Even calling onSubmit on a stale pre-reload editor reference after reload must never throw.
+	assert.doesNotThrow(() => stalePreReloadEditor.onSubmit("/reload"));
+	await new Promise((r) => setTimeout(r, 25));
+
 	// 6b. Reverse load order ([prompt-stash, prompt-suggestion]) also composes Ctrl+S and Right Arrow.
 	writeFileSync(
 		utilityConfigPath,
