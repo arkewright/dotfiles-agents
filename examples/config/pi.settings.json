@@ -17,7 +17,7 @@
     "cpa/claude-opus-5-5-high": "high"
   },
   "extensionChangelogVersions": {
-    "{\"source\":\"npm:@tmustier/pi-usage-extension\",\"scope\":\"user\"}": "0.10.2"
+    "{\"source\":\"npm:@tmustier/pi-usage-extension\",\"scope\":\"user\"}": "0.11.0"
   },
   "theme": "light",
   "compaction": {
