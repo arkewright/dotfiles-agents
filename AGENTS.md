@@ -61,6 +61,7 @@ Local-only components (not from upstream; leave untouched during sync):
 - `AGENTS/SYSTEM.md`: custom Pi system prompt (with `<docs>` extracted into `skills-pi/pi-docs`).
 - `skills-pi/pi-docs/`: Pi-only skill for locating and reading local Pi harness documentation and examples.
 - `extensions-pi/utility-model/`: Pi extension configuring a helper model and thinking level (`~/.pi/agent/utility-model.json`) discovered by other extensions over `pi.events` (`pi.utility-model:get`).
+- `extensions-pi/prompt-suggestion/`: Pi extension suggesting the user's next prompt as a dim placeholder in the TUI input box (accepted with Right Arrow) via `utility-model` on `agent_settled`, using pure user/assistant conversation history, a direct-instruction system prompt followed by the active system prompt, tail-retaining context truncation, and load-order-independent composition with `prompt-stash`.
 - `extensions-pi/agent-bus/`: Pi extension providing zero-daemon cross-agent messaging (`agent_list`, `agent_send`, `agent_rename`, `agent_kill`, `/agents`) over a shared local maildir bus with compaction/tree-safe queuing and `pi.agent-bus:renamed` sync events.
 - `install.sh`: custom installer (default `~/.agents/skills`, optional Pi `skills-pi/*` + `extensions-pi/*` + `AGENTS/*` + `examples/config/pi.settings.json`, direct overwrite with warning and no backups); never overwrite with upstream `install.sh`.
 

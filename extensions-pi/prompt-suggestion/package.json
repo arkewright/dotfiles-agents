@@ -1,0 +1,15 @@
+{
+	"name": "pi-prompt-suggestion-extension",
+	"private": true,
+	"type": "module",
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-tui": "*"
+	},
+	"scripts": {
+		"link": "just link",
+		"check": "just check",
+		"test": "just test"
+	}
+}
