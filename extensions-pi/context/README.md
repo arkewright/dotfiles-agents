@@ -1,43 +1,55 @@
 # context
 
-`/context` shows estimated context usage: system prompt, context files, skills,
-tool definitions (including MCP), messages, and free space. Messages expand into
-User, Assistant (Reasoning, Text, Tool calls), Tool results, Images, Other, and
-Summaries. Empty categories are omitted. Overview percentages use the context window size.
+`/context` visualizes how the model's context window is used:
+
+- `/context` opens an inline bottom-dock panel in Pi's editor slot (framed with
+  top/bottom borders, matching `/usage`), without opening a floating overlay.
+- `/context all` (plus `/context tools|skills|files|messages`, or pressing `a`
+  inside `/context`) renders a TUI-only entry directly in Pi's scrollable
+  message panel via `pi.registerEntryRenderer` + `pi.appendEntry` — never sent
+  to the LLM (0 context tokens), hidden in `/tree`, and ephemeral in memory.
+
+The overview displays a 20×10 (200-cell, 0.5%/cell) wafer grid paired with a
+category breakdown:
+
+- `⛀` (`<0.25%`) / `⛁` (`>=0.25%`): System prompt, System tools, MCP server
+  instructions (`<mcp_servers>` / `<codemode>`), MCP tools (active/declared),
+  Memory files (`AGENTS.md` / `CLAUDE.md`), Skills, and Messages. Empty
+  categories are omitted.
+- `⛶`: Free space (`window - used - autocompactBuffer`).
+- `⛝`: Autocompact buffer (`compaction.reserveTokens`, respecting per-model
+  `compaction.modelOverrides` and `compaction.enabled`).
+- `Auto-compact window: <threshold> / <window> tokens` and a summary counts
+  strip (`tools · MCP tools · memory files · skills`).
 
 ## Usage
 
 ```text
-/context          overview breakdown
-/context tools    all call/result tool names and tool-definition detail
-/context skills   also include per-skill detail
-/context all      include both (aliases: verbose, -v)
+/context             overview grid, categories, auto-compact window, and counts
+/context all         expand all tree sections (aliases: verbose, -v)
+/context tools       expand MCP tools, System tools, and per-tool call/result totals
+/context skills      expand skills grouped by source (User, Project, Package, Built-in)
+/context files       expand memory / project context files (alias: memory)
+/context messages    expand conversation message tree
 ```
 
-With `tools` or `all`, Tool calls and Tool results have separate detail sections
-below the existing file/skill/tool-definition details. Each lists all tool names,
-ranked independently by token footprint, with ties ordered by name. Headers count
-distinct names, not calls. The default view shows only their overview totals.
-
-The overlay scrolls with arrows, PageUp/PageDown, Home, and End, and closes with
-Esc, Enter, q, or Ctrl+C. Non-TUI output uses the same breakdown.
+Inside the `/context` dock panel:
+- `a` / `Tab`: close dock and emit `/context all` into the message panel
+- `q` / `Esc` / `Enter` / `Ctrl+C`: close
 
 ## Counting
 
-- The used total comes from `ctx.getContextUsage()`: Pi may combine provider usage
-  with estimates, and usage can be unknown immediately after compaction. When
-  unknown, the report uses raw estimates.
-- Categories use Pi's chars/4 estimator (`estimateTokens`), including its image
-  estimate, scaled with integer allocation so rows sum to the used total and
-  children sum to their parent. Per-tool detail reconciles with its overview row.
-  File, skill, and tool-definition details retain their separate raw estimates.
-- This is an approximate breakdown of retained context, not exact provider
-  tokenization or lifetime generation usage. Active branches, compaction, and
-  context edits determine which messages count.
-- Reasoning counts only recorded thinking text, not hidden/encrypted reasoning,
-  signatures, or reasoning usage counters. Calls count names and JSON arguments;
-  results count non-image content, including failures. Images from user messages,
-  tool results, and custom messages count only in Images, using Pi's fixed estimate
-  (currently 1,200 tokens each before scaling), not model-specific image sizing.
-  Result metadata and nested execution records do not add context. Historical and
-  qualified tool names are preserved even when the tool is no longer active.
+- Total used tokens come from `ctx.getContextUsage()` (or raw `estimateTokens`
+  estimates immediately after compaction while usage is pending).
+- Transcript `SystemMessage` entries are replayed in order (section replacements
+  and `null` deletions), matching Pi's `getCurrentSystemMessage()`.
+- Categories use Pi's `chars/4` estimator (`estimateTokens`) and reconcile
+  recursively to the used total. Undeclared `codemode` and unloaded `deferred`
+  MCP tools report `0 tokens` in `MCP tools · /mcp`, and skills with
+  `disableModelInvocation` report `0 tokens`.
+
+## Tests
+
+```bash
+node --import ./tests/pi-loader.mjs --test tests/context.test.mjs
+```

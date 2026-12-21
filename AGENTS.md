@@ -46,6 +46,9 @@ Locally customized files (update as local edits are added or removed):
   - `README.md`, `tests/*`: added self-contained `tests/pi-loader.mjs`, `--no-session` child attribution coverage, `PI_JOBS_TMUX_SOCKET` isolation, and optional `rmb-cost` loading so tests run without dropped `rmb-cost`.
 - `extensions-pi/btw/`:
   - `index.ts`: accept `readonly string[]` from Pi 1.10+ `pi.getActiveTools()`.
+- `extensions-pi/context/`:
+  - `index.ts`: replace floating overlay modal with an inline editor-slot dock panel (`ctx.ui.custom` without `overlay: true`, framed with `DynamicBorder`) for `/context` and a TUI-only message-panel custom entry (`pi.registerEntryRenderer` + `pi.appendEntry`, 0 LLM tokens, ephemeral in-memory snapshot) for `/context all` / `[a]` / sub-filters; render a 20×10 (`⛀`/`⛁`/`⛶`/`⛝`) wafer grid with side-by-side category breakdown, account for `compaction.reserveTokens` / `modelOverrides` / `enabled` autocompact buffer and `<threshold> / <window>` auto-compact window, replay `SystemMessage` patches accurately (separating `<mcp_servers>` / `<codemode>` MCP instructions and respecting `hiddenTools` & `disableModelInvocation`), and render `├`/`└` tree sections (`MCP tools · /mcp`, `System tools`, `Memory files`, `Skills` grouped by `SourceInfo`, and `Messages`).
+  - `README.md`, `tests/*`: add `tests/pi-loader.mjs` and unit/UI coverage in `tests/context.test.mjs`.
 - `extensions-pi/rewind/`:
   - `index.ts` + `tests/integration.test.mjs`: guard per-`sessionId` ownership in-process so a secondary `/btw` side session sharing `mainSessionId` never runs `blobs.gc()` on the live main session's unsettled or sibling-branch file checkpoints; updated integration test for Pi 1.10+ `emitBeforeAgentStart`.
 - `extensions-pi/scratchpad/`:
