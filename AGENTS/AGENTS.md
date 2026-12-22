@@ -22,7 +22,7 @@ Node.js: `npx -y` instead of `npm i -g`.
 
 - Resolve computable questions yourself. Ask the user for intent, tacit context, or authority only when investigation cannot supply the answer.
 
-- Delegate a self-contained survey when it would require at least three tool calls whose intermediate results will not be reused. Keep decisions and edits in the main thread; return the verdict and supporting evidence.
+- Delegate a self-contained survey to subagent when it would require at least three tool calls whose intermediate results will not be reused. Keep decisions and edits in the main thread; return the verdict and supporting evidence.
 
 - Before extending a list, table, enum, recipe, or local convention, inspect 2–3 siblings and match their structure, length, and register.
 
