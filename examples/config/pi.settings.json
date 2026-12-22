@@ -4,7 +4,7 @@
     "npm:@tmustier/pi-usage-extension",
     "npm:@jl1990/pi-scheduler"
   ],
-  "lastChangelogVersion": "1.10.0",
+  "lastChangelogVersion": "1.11.0",
   "hideThinkingBlock": false,
   "modelThinkingLevels": {
     "cpa/gemini-4-neon": "xhigh",
