@@ -11,7 +11,9 @@
 
 import { createHash } from "node:crypto";
 import {
+	copyFileSync,
 	existsSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
 	readFileSync,
@@ -21,7 +23,9 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export interface SnapshotFile {
 	/** Path relative to the session working directory. */
@@ -47,12 +51,47 @@ export function sha256(data: Buffer): string {
 	return createHash("sha256").update(data).digest("hex");
 }
 
-/** Absolute or cwd-relative input path -> path relative to cwd, or undefined when outside cwd. */
+function normalizeToolInputPath(inputPath: string): string {
+	let normalized = inputPath.startsWith("@") ? inputPath.slice(1) : inputPath;
+	if (normalized.startsWith("file://")) {
+		try {
+			normalized = fileURLToPath(normalized);
+		} catch {
+			return normalized;
+		}
+	} else if (normalized === "~" || normalized.startsWith("~/") || normalized.startsWith("~\\")) {
+		const home = process.env.HOME || homedir();
+		normalized = normalized === "~" ? home : join(home, normalized.slice(2));
+	}
+	return normalized;
+}
+
+function hasSymlinkAncestorWithin(root: string, relPath: string): boolean {
+	if (!relPath) return false;
+	const parts = relPath.split(sep);
+	let current = root;
+	for (let i = 0; i < parts.length - 1; i++) {
+		const segment = parts[i];
+		if (!segment) continue;
+		current = join(current, segment);
+		try {
+			if (lstatSync(current).isSymbolicLink()) return true;
+		} catch {
+			return false;
+		}
+	}
+	return false;
+}
+
+/** Absolute or cwd-relative input path -> path relative to cwd, or undefined when outside cwd or across a symlinked dir. */
 export function toWorkspaceRelative(cwd: string, inputPath: string): string | undefined {
 	const root = resolve(cwd);
-	const absolute = isAbsolute(inputPath) ? resolve(inputPath) : resolve(root, inputPath);
+	const normalized = normalizeToolInputPath(inputPath);
+	const absolute = isAbsolute(normalized) ? resolve(normalized) : resolve(root, normalized);
 	if (absolute !== root && !absolute.startsWith(root + sep)) return undefined;
-	return relative(root, absolute);
+	const rel = relative(root, absolute);
+	if (!rel || hasSymlinkAncestorWithin(root, rel)) return undefined;
+	return rel;
 }
 
 /** Symlinks and hard links are skipped because rewriting them replaces the link, not the file. */
@@ -86,6 +125,33 @@ export class BlobStore {
 		writeFileSync(temp, data, { mode: 0o600 });
 		renameSync(temp, path);
 		return hash;
+	}
+
+	has(hash: string): boolean {
+		return Boolean(hash) && existsSync(this.blobPath(hash));
+	}
+
+	/** Hardlink or copy a missing blob from an ancestor session's store (for `/fork` and `/clone`). */
+	copyFrom(other: BlobStore, hash: string): boolean {
+		if (!hash) return false;
+		const dst = this.blobPath(hash);
+		if (existsSync(dst)) return true;
+		const src = join(other.root, "blobs", hash);
+		if (!existsSync(src)) return false;
+		try {
+			mkdirSync(dirname(dst), { recursive: true, mode: 0o700 });
+			try {
+				linkSync(src, dst);
+				return true;
+			} catch {
+				const temp = `${dst}.${process.pid}.tmp`;
+				copyFileSync(src, temp);
+				renameSync(temp, dst);
+				return true;
+			}
+		} catch {
+			return false;
+		}
 	}
 
 	get(hash: string): Buffer | undefined {
@@ -165,7 +231,7 @@ export function applyRestore(cwd: string, plan: Map<string, SnapshotFile>, blobs
 	const root = resolve(cwd);
 	for (const [relPath, file] of plan) {
 		const absolute = resolve(root, relPath);
-		if (absolute !== root && !absolute.startsWith(root + sep)) {
+		if ((absolute !== root && !absolute.startsWith(root + sep)) || hasSymlinkAncestorWithin(root, relPath)) {
 			report.skipped.push(relPath);
 			continue;
 		}
@@ -181,16 +247,20 @@ export function applyRestore(cwd: string, plan: Map<string, SnapshotFile>, blobs
 			}
 			try {
 				const stat = lstatSync(absolute);
-				if (stat.isSymbolicLink() || stat.nlink > 1) {
+				if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink > 1) {
 					report.skipped.push(relPath);
 					continue;
 				}
 			} catch {
 				// Absent right now: recreate it.
 			}
-			mkdirSync(dirname(absolute), { recursive: true });
-			writeFileSync(absolute, data);
-			report.restored.push(relPath);
+			try {
+				mkdirSync(dirname(absolute), { recursive: true });
+				writeFileSync(absolute, data);
+				report.restored.push(relPath);
+			} catch {
+				report.skipped.push(relPath);
+			}
 		} else {
 			let stat;
 			try {
@@ -198,12 +268,16 @@ export function applyRestore(cwd: string, plan: Map<string, SnapshotFile>, blobs
 			} catch {
 				continue; // Already absent, nothing to do.
 			}
-			if (stat.isSymbolicLink() || stat.nlink > 1 || stat.isDirectory()) {
+			if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink > 1 || stat.isDirectory()) {
 				report.skipped.push(relPath);
 				continue;
 			}
-			rmSync(absolute);
-			report.deleted.push(relPath);
+			try {
+				rmSync(absolute);
+				report.deleted.push(relPath);
+			} catch {
+				report.skipped.push(relPath);
+			}
 		}
 	}
 	return report;
@@ -304,6 +378,7 @@ export function summarizeCheckpoints(
 	cwd: string,
 	checkpoints: Checkpoint[],
 	blobs: BlobStore,
+	maxFileBytes = 8 * 1024 * 1024,
 ): Map<Checkpoint, CheckpointStat> {
 	const root = resolve(cwd);
 	const next = new Map<string, SnapshotFile>();
@@ -319,9 +394,15 @@ export function summarizeCheckpoints(
 		if (diskCache.has(relPath)) return diskCache.get(relPath);
 		const absolute = resolve(root, relPath);
 		let text: string | undefined;
-		if (absolute === root || absolute.startsWith(root + sep)) {
+		if (
+			(absolute === root || absolute.startsWith(root + sep)) &&
+			!hasSymlinkAncestorWithin(root, relPath) &&
+			isRestorableFile(absolute)
+		) {
 			try {
-				text = readFileSync(absolute, "utf8");
+				if (statSync(absolute).size <= maxFileBytes) {
+					text = readFileSync(absolute, "utf8");
+				}
 			} catch {
 				text = undefined;
 			}
@@ -344,6 +425,10 @@ export function summarizeCheckpoints(
 				continue;
 			}
 			const before = file.existed ? blobText(file.hash) : undefined;
+			if (file.existed && before === undefined) {
+				files.push({ path: file.path, added: 0, removed: 0, skipped: true });
+				continue;
+			}
 			const afterCapture = next.get(file.path);
 			const after = afterCapture
 				? afterCapture.existed

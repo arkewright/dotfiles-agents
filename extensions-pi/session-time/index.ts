@@ -27,6 +27,7 @@ export function statusText(summary: TimeSummary, paint: Paint = (_color, text) =
 }
 
 type Handlers = {
+	prepareStart(): void;
 	start(ctx: ExtensionContext): void;
 	update(ctx: ExtensionContext, change: (tracker: RunTracker) => void): void;
 	settle(ctx: ExtensionContext, aborted: boolean): void;
@@ -58,8 +59,8 @@ export function register(pi: ExtensionAPI, now?: () => number): void {
 			ticker = undefined;
 		};
 		const render = (target: ExtensionContext) => {
-			if (target.mode !== "tui") return;
 			try {
+				if (target.mode !== "tui") return;
 				const { theme } = target.ui;
 				target.ui.setStatus(STATUS_KEY, statusText(summary(), (color, text) => theme.fg(color, text)));
 			} catch {
@@ -76,14 +77,17 @@ export function register(pi: ExtensionAPI, now?: () => number): void {
 				toolCalls: times.toolCalls,
 				...extra,
 			};
+			pi.appendEntry(ENTRY_TYPE, data);
 			addTimes(recorded, data);
 			recordedRuns++;
 			last = addTimes(emptyTimes(), data);
-			pi.appendEntry(ENTRY_TYPE, data);
 		};
 
 		Reflect.set(manager, SUMMARY, summary);
 		handlers = {
+			prepareStart() {
+				tracker.prepareStart();
+			},
 			start(target) {
 				if (!tracker.start()) return;
 				render(target);
@@ -101,8 +105,11 @@ export function register(pi: ExtensionAPI, now?: () => number): void {
 				stopTicker();
 				const times = tracker.settle();
 				if (times === undefined) return;
-				record(times, aborted ? { aborted } : {});
-				render(target);
+				try {
+					record(times, aborted ? { aborted } : {});
+				} finally {
+					render(target);
+				}
 			},
 		};
 		release = () => {
@@ -117,7 +124,7 @@ export function register(pi: ExtensionAPI, now?: () => number): void {
 		};
 		render(ctx);
 	});
-	pi.on("before_agent_start", (_event, ctx) => { handlers?.start(ctx); });
+	pi.on("before_agent_start", () => { handlers?.prepareStart(); });
 	pi.on("agent_start", (_event, ctx) => { handlers?.start(ctx); });
 	pi.on("ui_prompt_start", (_event, ctx) => { handlers?.update(ctx, (t) => t.promptStart()); });
 	pi.on("ui_prompt_end", (_event, ctx) => { handlers?.update(ctx, (t) => t.promptEnd()); });

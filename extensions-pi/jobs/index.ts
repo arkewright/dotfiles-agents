@@ -16,7 +16,7 @@
  * synchronously via `pi.events`.
  */
 
-import { statSync, writeFileSync } from "node:fs";
+import { renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
 	copyToClipboard,
@@ -95,6 +95,7 @@ interface JobStartParams {
 interface AgentBusProviderLite {
 	getBus(): string;
 	getName(): string;
+	isExplicitName?(): boolean;
 }
 
 interface PreparedSandboxLite {
@@ -131,38 +132,74 @@ interface UtilityModelProviderLite {
 /** The loaded sandbox extension's provider, if any. It answers synchronously. */
 function findSandbox(pi: ExtensionAPI): SandboxProviderLite | undefined {
 	let found: SandboxProviderLite | undefined;
-	pi.events?.emit(SANDBOX_CHANNEL, (provider: SandboxProviderLite) => {
-		found = provider;
-	});
+	try {
+		pi.events?.emit(SANDBOX_CHANNEL, (provider: SandboxProviderLite) => {
+			found = provider;
+		});
+	} catch {
+		return undefined;
+	}
 	return found;
 }
 
 /** The loaded utility-model extension's provider, if any. It answers synchronously. */
 function findUtilityModel(pi: ExtensionAPI): UtilityModelProviderLite | undefined {
 	let found: UtilityModelProviderLite | undefined;
-	pi.events?.emit(UTILITY_MODEL_CHANNEL, (provider: UtilityModelProviderLite) => {
-		found = provider;
-	});
+	try {
+		pi.events?.emit(UTILITY_MODEL_CHANNEL, (provider: UtilityModelProviderLite) => {
+			found = provider;
+		});
+	} catch {
+		return undefined;
+	}
 	return found;
 }
 
 /** The loaded agent-bus extension's provider, if any. It answers synchronously. */
 function findAgentBus(pi: ExtensionAPI): AgentBusProviderLite | undefined {
 	let found: AgentBusProviderLite | undefined;
-	pi.events?.emit(AGENT_BUS_CHANNEL, (provider: AgentBusProviderLite) => {
-		found = provider;
-	});
+	try {
+		pi.events?.emit(AGENT_BUS_CHANNEL, (provider: AgentBusProviderLite) => {
+			found = provider;
+		});
+	} catch {
+		return undefined;
+	}
 	return found;
+}
+
+function notifySafe(
+	ctx: ExtensionContext | undefined,
+	text: string,
+	level: "info" | "warning" | "error" = "info",
+): void {
+	if (ctx) {
+		try {
+			if (ctx.hasUI) {
+				ctx.ui.notify(text, level);
+				return;
+			}
+		} catch {
+			return;
+		}
+	}
+	if (level === "info") console.log(text);
+	else console.error(text);
 }
 
 function syncCurrentJobNameFile(name: string, jobDir = registry.parentJobDir ?? process.env.PI_JOB_DIR?.trim()): void {
 	if (!jobDir) return;
 	const sanitized = sanitizeJobName(name);
 	if (!sanitized) return;
+	const target = join(jobDir, "name");
+	const tmp = `${target}.tmp.${process.pid}`;
 	try {
-		writeFileSync(join(jobDir, "name"), `${sanitized}\n`);
+		writeFileSync(tmp, `${sanitized}\n`, { mode: 0o600 });
+		renameSync(tmp, target);
 	} catch {
-		// Parent job dir may be read-only or already removed.
+		try {
+			rmSync(tmp, { force: true });
+		} catch {}
 	}
 }
 
@@ -193,11 +230,15 @@ function label(job: Job): string {
 	return `job ${job.id}${job.name ? ` "${job.name}"` : ""}`;
 }
 
-function deliver(text: string): void {
+function deliver(text: string, jobSessionId?: string): void {
+	if (jobSessionId && registry.activeSessionId && jobSessionId !== registry.activeSessionId) {
+		return;
+	}
 	try {
 		registry.notify(text);
 	} catch {
-		// The runtime may have been replaced by /reload; the newest load owns delivery.
+		// Buffer across `/reload` while old `pi` is stale or new `pi` is not bound yet.
+		registry.pendingNotifications.push({ sessionId: jobSessionId, text });
 	}
 }
 
@@ -332,29 +373,47 @@ export function cleanGeneratedJobName(raw: string): string | undefined {
  * asynchronously generate a concise title (at most 20 words) and update both `job.name` and its
  * tmux window name. When `utility-model` is absent or unset (empty), keep the initial random string.
  */
-function maybeAutoNameJob(pi: ExtensionAPI, job: Job, ctx: ExtensionToolContext): void {
+function maybeAutoNameJob(
+	pi: ExtensionAPI,
+	job: Job,
+	ctx: ExtensionToolContext,
+	controllers: Set<AbortController>,
+): void {
 	if (job.explicitName) return;
-	const provider = findUtilityModel(pi);
-	if (!provider) return;
-	const resolved = provider.resolve(ctx, { fallbackToMain: false });
-	if (!resolved) return;
+	let provider: UtilityModelProviderLite | undefined;
+	let resolved: ReturnType<UtilityModelProviderLite["resolve"]>;
+	let cwd: string;
+	try {
+		provider = findUtilityModel(pi);
+		if (!provider) return;
+		resolved = provider.resolve(ctx, { fallbackToMain: false });
+		if (!resolved) return;
+		cwd = ctx.cwd;
+	} catch {
+		return;
+	}
 
 	const expectedVersion = job.nameVersion;
 	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), AUTO_NAME_TIMEOUT_MS);
+	controllers.add(controller);
+	const abort = () => controller.abort();
+	const timeout = setTimeout(abort, AUTO_NAME_TIMEOUT_MS);
 	timeout.unref();
+	void job.done.then(abort);
 	const maxTokens = resolved.thinkingLevel === "off" ? 96 : 512;
 
-	void provider
-		.completeText(ctx, {
-			systemPrompt: AUTO_NAME_SYSTEM_PROMPT,
-			prompt: buildAutoNamePrompt(job.command, ctx.cwd),
-			maxTokens,
-			signal: controller.signal,
-			fallbackToMain: false,
-		})
+	void Promise.resolve()
+		.then(() =>
+			provider!.completeText(ctx, {
+				systemPrompt: AUTO_NAME_SYSTEM_PROMPT,
+				prompt: buildAutoNamePrompt(job.command, cwd),
+				maxTokens,
+				signal: controller.signal,
+				fallbackToMain: false,
+			}),
+		)
 		.then((result) => {
-			if (!result || job.nameVersion !== expectedVersion) return;
+			if (!result || controller.signal.aborted || !job.running || job.nameVersion !== expectedVersion) return;
 			const nextName = cleanGeneratedJobName(result.text);
 			if (!nextName) return;
 			try {
@@ -368,6 +427,7 @@ function maybeAutoNameJob(pi: ExtensionAPI, job: Job, ctx: ExtensionToolContext)
 		})
 		.finally(() => {
 			clearTimeout(timeout);
+			controllers.delete(controller);
 		});
 }
 
@@ -400,7 +460,7 @@ function watchJob(job: Job, pattern: RegExp | undefined, timeoutSeconds: number)
 		pending = [];
 		registry.activeWatchers = Math.max(0, registry.activeWatchers - 1);
 		job.watchers--;
-		deliver(`${tag()} ${reason}${batch ? `\n${batch}` : ""}`);
+		deliver(`${tag()} ${reason}${batch ? `\n${batch}` : ""}`, job.sessionId);
 	};
 
 	const flush = () => {
@@ -417,7 +477,7 @@ function watchJob(job: Job, pattern: RegExp | undefined, timeoutSeconds: number)
 			stop(`stopped: more than ${FLOOD_EVENTS} notifications in ${FLOOD_WINDOW_MS / 1000}s`);
 			return;
 		}
-		deliver(`${tag()}\n${shown.join("\n")}${extra > 0 ? `\n(+${extra} more lines in ${job.stdoutPath})` : ""}`);
+		deliver(`${tag()}\n${shown.join("\n")}${extra > 0 ? `\n(+${extra} more lines in ${job.stdoutPath})` : ""}`, job.sessionId);
 	};
 
 	const onData = (data: Buffer) => {
@@ -449,8 +509,11 @@ function isContextAlive(ctx: ExtensionContext | undefined): boolean {
 export default function jobsExtension(pi: ExtensionAPI): void {
 	const instanceId = Symbol("jobs-instance");
 	let uiCtx: ExtensionContext | undefined;
+	let secondary = false;
 	let widgetMounted = false;
 	let widgetTui: TUI | undefined;
+	let settleAbort = new AbortController();
+	const autoNameControllers = new Set<AbortController>();
 
 	const hasOtherLiveOwner = (): boolean => {
 		const current = registry.owner;
@@ -461,7 +524,7 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 	};
 
 	/** True when an in-process side session (e.g. /btw) loaded extensions while the main session is active. */
-	const isSecondary = (): boolean => hasOtherLiveOwner();
+	const isSecondary = (): boolean => secondary || hasOtherLiveOwner();
 
 	const getWidgetSnapshot = (): TmuxJobsWidgetSnapshot | undefined => {
 		const jobs = listJobs();
@@ -519,13 +582,12 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 	const defaultNotify = (text: string) => {
 		pi.sendMessage({ customType: "job", content: text, display: true }, { triggerTurn: true, deliverAs: "steer" });
 	};
+	const bufferNotify = (text: string) => {
+		registry.pendingNotifications.push({ sessionId: registry.activeSessionId, text });
+	};
 	const defaultOnChange = () => {
 		syncTmuxWidget();
 	};
-	if (!hasOtherLiveOwner()) {
-		registry.notify = defaultNotify;
-		registry.onChange = defaultOnChange;
-	}
 
 	pi.registerMessageRenderer("job", createJobMessageRenderer());
 
@@ -568,20 +630,53 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 	// agent for a heal-or-kill decision instead of hanging the run forever.
 	pi.on("agent_before_settle", async (_event, ctx) => {
 		if (ctx.mode !== "print" && ctx.mode !== "json") return;
-		const running = listJobs().filter((job) => job.running);
+		const sessionId = ctx.sessionManager.getSessionId();
+		const running = listJobs().filter((job) => job.running && (!job.sessionId || job.sessionId === sessionId));
 		if (running.length === 0) return;
 		for (const job of running) job.keepAlive();
+
+		const waitInterrupted = <T>(work: Promise<T>): Promise<T | "interrupted"> =>
+			new Promise((resolve) => {
+				let settled = false;
+				const finish = (value: T | "interrupted") => {
+					if (settled) return;
+					settled = true;
+					cleanup();
+					resolve(value);
+				};
+				const onInterrupt = () => finish("interrupted");
+				const cleanup = () => {
+					settleAbort.signal.removeEventListener("abort", onInterrupt);
+					process.off("SIGTERM", onInterrupt);
+					process.off("SIGHUP", onInterrupt);
+					process.off("SIGINT", onInterrupt);
+				};
+				if (settleAbort.signal.aborted) {
+					finish("interrupted");
+					return;
+				}
+				settleAbort.signal.addEventListener("abort", onInterrupt, { once: true });
+				process.once("SIGTERM", onInterrupt);
+				process.once("SIGHUP", onInterrupt);
+				process.once("SIGINT", onInterrupt);
+				work.then(finish, () => finish("interrupted"));
+			});
+
 		if (HEARTBEAT_BASE_SECONDS <= 0) {
-			await Promise.race(running.map((job) => job.done));
+			const outcome = await waitInterrupted(Promise.race(running.map((job) => job.done)));
+			if (outcome === "interrupted") {
+				for (const job of running) if (job.running) job.detach();
+				return;
+			}
 			return { continue: true };
 		}
 
 		const reportDue = (): boolean => {
 			const now = Date.now();
-			const live = listJobs().filter((job) => job.running);
+			const live = listJobs().filter((job) => job.running && (!job.sessionId || job.sessionId === sessionId));
 			const due = live.filter((job) => job.heartbeatDue(now));
 			if (due.length === 0) return false;
-			deliver(heartbeatMessage(due, live, now));
+			deliver(heartbeatMessage(due, live, now), sessionId);
 			for (const job of due) job.advanceHeartbeat(now, HEARTBEAT_MAX_SECONDS);
 			return true;
 		};
@@ -598,10 +693,16 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 			timer = setTimeout(() => resolve("tick"), Math.max(1, next - Date.now()));
 		});
 		try {
-			const winner = await Promise.race([
-				...running.map((job) => job.done.then(() => "done" as const)),
-				tick,
-			]);
+			const winner = await waitInterrupted(
+				Promise.race([
+					...running.map((job) => job.done.then(() => "done" as const)),
+					tick,
+				]),
+			);
+			if (winner === "interrupted") {
+				for (const job of running) if (job.running) job.detach();
+				return;
+			}
 			if (winner === "tick") reportDue();
 		} finally {
 			if (timer) clearTimeout(timer);
@@ -644,8 +745,14 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 				...(sandbox ? { sandbox: Type.Optional(sandbox.parameter) } : {}),
 			}),
 			...createJobToolRenderers("start"),
-			async execute(_toolCallId, params: JobStartParams, _signal, _onUpdate, ctx: ExtensionToolContext) {
+			async execute(_toolCallId, params: JobStartParams, signal, _onUpdate, ctx: ExtensionToolContext) {
+				if (signal?.aborted) throw new Error("Job start aborted.");
 				const prepared = sandbox ? await sandbox.prepare(params.sandbox, ctx.cwd) : undefined;
+				if (signal?.aborted) {
+					await prepared?.dispose();
+					throw new Error("Job start aborted.");
+				}
+				const jobSessionId = ctx.sessionManager.getSessionId();
 				let job: Job;
 				try {
 					const env = sessionEnv(pi, ctx);
@@ -655,6 +762,7 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 						shell: prepared ? prepared.shell(getShellConfig()) : getShellConfig(),
 						env: prepared ? prepared.env(env) : env,
 						name: params.name,
+						sessionId: jobSessionId,
 						timeoutSeconds: params.timeout,
 						pty: params.pty,
 						reapGroup: prepared?.reapGroup ?? false,
@@ -663,14 +771,26 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 					await prepared?.dispose();
 					throw error;
 				}
-				if (prepared) void job.done.then(() => prepared.dispose());
+				if (signal?.aborted) {
+					job.kill();
+					await prepared?.dispose();
+					throw new Error("Job start aborted.");
+				}
+				if (prepared) {
+					const disposePrepared = () => {
+						registry.exitCleanups.delete(disposePrepared);
+						void prepared.dispose();
+					};
+					registry.exitCleanups.add(disposePrepared);
+					void job.done.then(disposePrepared);
+				}
 				job.detach();
-				maybeAutoNameJob(pi, job, ctx);
+				maybeAutoNameJob(pi, job, ctx, autoNameControllers);
 				void job.done.then(() => {
 					// A live watch delivers its own exit message (with matched output), so defer to it.
 					if (job.observed || job.watchers > 0) return;
 					job.observed = true;
-					deliver(`[${label(job)}] finished: ${statusLine(job)}\n${readTail(job.stdoutPath, 20)}`);
+					deliver(`[${label(job)}] finished: ${statusLine(job)}\n${readTail(job.stdoutPath, 20)}`, job.sessionId);
 				});
 				return {
 					content: [{ type: "text", text: jobContract(job) }],
@@ -702,8 +822,12 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		const sandbox = findSandbox(pi);
 		if (sandbox) registerJobStart(sandbox);
-		if (isSecondary()) return;
+		secondary = hasOtherLiveOwner();
+		if (secondary) return;
+		settleAbort = new AbortController();
 		uiCtx = ctx;
+		const sessionId = ctx.sessionManager.getSessionId();
+		registry.activeSessionId = sessionId;
 		registry.owner = { id: instanceId, isAlive: () => isContextAlive(uiCtx) };
 		registry.notify = defaultNotify;
 		registry.onChange = defaultOnChange;
@@ -715,29 +839,54 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 			delete process.env.PI_JOB_DIR;
 			delete process.env.PI_JOB_ID;
 		}
-		const explicitAgentName = Boolean(
-			(typeof pi.getFlag === "function" && pi.getFlag("agent-name")) || process.env.PI_AGENT_NAME?.trim(),
-		);
-		if (registry.parentJobDir && (ctx.mode === "tui" || explicitAgentName)) {
-			const bus = findAgentBus(pi);
-			if (bus) {
+		if (registry.parentJobDir) {
+			const trySyncInitialBusName = (): boolean => {
+				const bus = findAgentBus(pi);
+				if (!bus) return false;
 				try {
-					syncCurrentJobNameFile(bus.getName());
+					const explicit = Boolean(bus.isExplicitName?.() || process.env.PI_AGENT_NAME?.trim());
+					if (ctx.mode === "tui" || explicit) {
+						syncCurrentJobNameFile(bus.getName());
+					}
+					return true;
 				} catch {
-					// Agent bus may initialize on its own session_start handler right after us.
-					queueMicrotask(() => {
-						try {
-							syncCurrentJobNameFile(bus.getName());
-						} catch {}
-					});
+					return false;
+				}
+			};
+			if (!trySyncInitialBusName()) {
+				queueMicrotask(() => {
+					if (!trySyncInitialBusName()) {
+						setImmediate(() => {
+							trySyncInitialBusName();
+						}).unref?.();
+					}
+				});
+			}
+		}
+		if (registry.pendingNotifications.length > 0) {
+			const queued = registry.pendingNotifications.splice(0, registry.pendingNotifications.length);
+			for (const item of queued) {
+				if (!item.sessionId || item.sessionId === sessionId) {
+					deliver(item.text, item.sessionId);
 				}
 			}
 		}
 		syncTmuxWidget(ctx);
 	});
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (event) => {
 		if (isSecondary()) return;
+		settleAbort.abort();
+		for (const controller of autoNameControllers) {
+			controller.abort();
+		}
+		autoNameControllers.clear();
 		if (registry.owner?.id === instanceId) registry.owner = undefined;
+		if (registry.notify === defaultNotify) {
+			registry.notify = event?.reason === "reload" ? bufferNotify : () => {};
+		}
+		if (event?.reason && event.reason !== "reload") {
+			registry.pendingNotifications.length = 0;
+		}
 		uiCtx = undefined;
 		widgetMounted = false;
 		widgetTui = undefined;
@@ -893,21 +1042,16 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 			if (trimmed === "copy") {
 				const tmux = getTmuxSession();
 				if (!tmux) {
-					const msg = "No active tmux jobs session.";
-					if (ctx.hasUI) ctx.ui.notify(msg, "warning");
-					else console.log(msg);
+					notifySafe(ctx, "No active tmux jobs session.", "warning");
 					return;
 				}
 				const cmd = tmuxAttachCommand(tmux.sessionName, tmux.socket);
 				try {
 					await copyToClipboard(cmd);
-					const msg = `Copied: ${cmd}`;
-					if (ctx.hasUI) ctx.ui.notify(msg, "info");
-					else console.log(msg);
+					notifySafe(ctx, `Copied: ${cmd}`, "info");
 				} catch (error) {
 					const msg = `Copy failed (${error instanceof Error ? error.message : String(error)}). Command: ${cmd}`;
-					if (ctx.hasUI) ctx.ui.notify(msg, "error");
-					else console.error(msg);
+					notifySafe(ctx, msg, "error");
 				}
 				return;
 			}
@@ -916,29 +1060,21 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 				const rest = trimmed.slice("rename".length).trim();
 				const split = rest.search(/\s/);
 				if (split < 0) {
-					const msg = "Usage: /jobs rename <id> <newName>";
-					if (ctx.hasUI) ctx.ui.notify(msg, "error");
-					else console.error(msg);
+					notifySafe(ctx, "Usage: /jobs rename <id> <newName>", "error");
 					return;
 				}
 				const id = rest.slice(0, split);
 				const nextName = rest.slice(split).trim();
 				const job = getJob(id);
 				if (!job) {
-					const msg = `No job with id ${JSON.stringify(id)}.`;
-					if (ctx.hasUI) ctx.ui.notify(msg, "error");
-					else console.error(msg);
+					notifySafe(ctx, `No job with id ${JSON.stringify(id)}.`, "error");
 					return;
 				}
 				try {
 					const updated = job.rename(nextName);
-					const msg = `Renamed job ${job.id} to ${JSON.stringify(updated)} (tmux window ${job.tmuxWindowId} updated).`;
-					if (ctx.hasUI) ctx.ui.notify(msg, "info");
-					else console.log(msg);
+					notifySafe(ctx, `Renamed job ${job.id} to ${JSON.stringify(updated)} (tmux window ${job.tmuxWindowId} updated).`, "info");
 				} catch (error) {
-					const msg = error instanceof Error ? error.message : String(error);
-					if (ctx.hasUI) ctx.ui.notify(msg, "error");
-					else console.error(msg);
+					notifySafe(ctx, error instanceof Error ? error.message : String(error), "error");
 				}
 				return;
 			}
@@ -959,9 +1095,7 @@ export default function jobsExtension(pi: ExtensionAPI): void {
 					lines.push(`${label(job)} [${job.tmuxWindowId}]: ${statusLine(job)} - ${truncate(job.command, 100)}`);
 				}
 			}
-			const text = lines.join("\n");
-			if (ctx.hasUI) ctx.ui.notify(text, "info");
-			else console.log(text);
+			notifySafe(ctx, lines.join("\n"), "info");
 		},
 	});
 }

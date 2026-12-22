@@ -13,7 +13,7 @@
  * the user's editor, or tools other than `edit`/`write` are not captured.
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, openSync, readFileSync, readSync, closeSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -26,6 +26,7 @@ import {
 	applyRestore,
 	isRestorableFile,
 	planRestore,
+	sha256,
 	summarizeCheckpoints,
 	toWorkspaceRelative,
 } from "./store.ts";
@@ -57,10 +58,60 @@ interface Config {
 	maxFileBytes: number;
 }
 
+interface StagedCallCapture {
+	relPath: string;
+	snapshot: SnapshotFile;
+	addedBytes: number;
+}
+
 interface OpenRun {
 	files: Map<string, SnapshotFile>;
+	/** Captures created on `tool_call` keyed by `toolCallId`, rolled back if blocked/aborted unchanged. */
+	stagedByCallId: Map<string, StagedCallCapture>;
 	/** Bytes stored for this run, so one prompt cannot exceed maxBytes on its own. */
 	bytes: number;
+}
+
+function readSessionHeader(sessionFile: string): { id?: string; parentSession?: string } | undefined {
+	let fd: number | undefined;
+	try {
+		fd = openSync(sessionFile, "r");
+		const buf = Buffer.alloc(4096);
+		const bytes = readSync(fd, buf, 0, buf.length, 0);
+		if (bytes <= 0) return undefined;
+		const firstLine = buf.subarray(0, bytes).toString("utf8").split(/\r?\n/, 1)[0];
+		if (!firstLine) return undefined;
+		const parsed = JSON.parse(firstLine) as { type?: unknown; id?: unknown; parentSession?: unknown };
+		if (parsed.type !== "session") return undefined;
+		return {
+			id: typeof parsed.id === "string" ? parsed.id : undefined,
+			parentSession: typeof parsed.parentSession === "string" ? parsed.parentSession : undefined,
+		};
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {}
+		}
+	}
+}
+
+function collectAncestorSessionIds(ctx: ExtensionContext): string[] {
+	const getHeader = (ctx.sessionManager as { getHeader?: () => { parentSession?: string } | null | undefined }).getHeader;
+	let parentFile = typeof getHeader === "function" ? getHeader.call(ctx.sessionManager)?.parentSession : undefined;
+	const seenFiles = new Set<string>();
+	const ids: string[] = [];
+	while (parentFile && !seenFiles.has(parentFile) && ids.length < 16) {
+		seenFiles.add(parentFile);
+		const header = readSessionHeader(parentFile);
+		if (header?.id && VALID_SESSION_ID.test(header.id)) {
+			ids.push(header.id);
+		}
+		parentFile = header?.parentSession;
+	}
+	return ids;
 }
 
 /** Pi's agent directory, matching getAgentDir() from the package without a runtime import. */
@@ -177,8 +228,15 @@ function describe(report: RestoreReport): string {
 }
 
 function notify(ctx: ExtensionCommandContext | ExtensionContext, text: string, type: "info" | "warning" | "error"): void {
-	if (ctx.hasUI) ctx.ui.notify(text, type);
-	else console.log(text);
+	try {
+		if (ctx.hasUI) {
+			ctx.ui.notify(text, type);
+			return;
+		}
+	} catch {
+		return;
+	}
+	console.log(text);
 }
 
 interface RewindOwner {
@@ -206,6 +264,8 @@ export default function rewindExtension(pi: ExtensionAPI): void {
 	const owners = getRewindOwners();
 	let activeCtx: ExtensionContext | undefined;
 	let ownedBlobRoot: string | undefined;
+	let ownedSessionEphemeral = false;
+	let pickerOpen = false;
 	let config = loadConfig();
 	let blobs: BlobStore | undefined;
 	let checkpoints: Checkpoint[] = [];
@@ -230,18 +290,30 @@ export default function rewindExtension(pi: ExtensionAPI): void {
 	/** Drop oldest checkpoints until the count and byte budgets hold, then release their blobs. */
 	const trim = (): void => {
 		if (!blobs) return;
-		let dropped = false;
-		for (;;) {
-			const overCount = checkpoints.length > config.maxCheckpoints;
-			if (checkpoints.length <= 1 || (!overCount && referencedBytes() <= config.maxBytes)) break;
-			const before = referencedBytes();
+		while (checkpoints.length > config.maxCheckpoints && checkpoints.length > 1) {
 			checkpoints.shift();
-			dropped = true;
-			// Evicting can free nothing when newer checkpoints share the blob; stop rather than
-			// discard history for no gain. The captured run itself is capped at maxBytes.
-			if (!overCount && referencedBytes() >= before) break;
 		}
-		if (dropped) blobs.gc(referenced());
+		if (checkpoints.length > 1 && referencedBytes() > config.maxBytes) {
+			// Evict the smallest prefix that actually reduces referenced bytes; roll back if an entire
+			// prefix shares all blobs with the newest checkpoint so we never discard history for 0 gain.
+			while (checkpoints.length > 1 && referencedBytes() > config.maxBytes) {
+				const before = referencedBytes();
+				const candidatePrefix: Checkpoint[] = [];
+				let reduced = false;
+				while (checkpoints.length > 1) {
+					candidatePrefix.push(checkpoints.shift()!);
+					if (referencedBytes() < before) {
+						reduced = true;
+						break;
+					}
+				}
+				if (!reduced) {
+					checkpoints.unshift(...candidatePrefix);
+					break;
+				}
+			}
+		}
+		blobs.gc(referenced());
 	};
 
 	pi.on("session_start", (_event, ctx) => {
@@ -249,6 +321,7 @@ export default function rewindExtension(pi: ExtensionAPI): void {
 			owners.delete(ownedBlobRoot);
 		}
 		ownedBlobRoot = undefined;
+		ownedSessionEphemeral = false;
 		activeCtx = ctx;
 		config = loadConfig();
 		open = undefined;
@@ -273,6 +346,8 @@ export default function rewindExtension(pi: ExtensionAPI): void {
 			owners.delete(blobRoot);
 		}
 		ownedBlobRoot = blobRoot;
+		const isPersisted = (ctx.sessionManager as { isPersisted?: () => boolean }).isPersisted;
+		ownedSessionEphemeral = typeof isPersisted === "function" && isPersisted.call(ctx.sessionManager) === false;
 		owners.set(blobRoot, {
 			id: instanceId,
 			sessionManager: ctx.sessionManager,
@@ -288,30 +363,68 @@ export default function rewindExtension(pi: ExtensionAPI): void {
 		}
 		checkpoints.sort((a, b) => a.seq - b.seq);
 		nextSeq = checkpoints.reduce((max, checkpoint) => Math.max(max, checkpoint.seq + 1), 1);
+
+		// Inherit missing blobs from parent/ancestor sessions across `/fork`, `/clone`, or `pi --fork`.
+		const missingHashes = new Set<string>();
+		for (const checkpoint of checkpoints) {
+			for (const file of checkpoint.files) {
+				if (file.existed && !file.skipped && file.hash && !blobs.has(file.hash)) {
+					missingHashes.add(file.hash);
+				}
+			}
+		}
+		if (missingHashes.size > 0) {
+			for (const ancestorId of collectAncestorSessionIds(ctx)) {
+				const ancestorStore = new BlobStore(join(agentDir(), "rewind", ancestorId));
+				for (const hash of [...missingHashes]) {
+					if (blobs.copyFrom(ancestorStore, hash)) {
+						missingHashes.delete(hash);
+					}
+				}
+				if (missingHashes.size === 0) break;
+			}
+		}
+
+		// Drop prefix checkpoints whose blobs were previously evicted by `trim()`, so they do not
+		// reappear as broken entries with missing blobs after `/reload` or `/resume`.
+		while (
+			checkpoints.length > 0 &&
+			checkpoints[0]!.files.some((file) => file.existed && !file.skipped && file.hash && !blobs!.has(file.hash))
+		) {
+			checkpoints.shift();
+		}
+
 		trim();
 		// Also reclaim blobs no surviving checkpoint references: leftovers from a run that crashed
 		// before its entry was committed. Assumes one live pi process per session id.
 		blobs.gc(referenced());
 	});
 
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (event) => {
 		activeCtx = undefined;
+		const rootToClean = ownedSessionEphemeral && event?.reason && event.reason !== "reload" ? ownedBlobRoot : undefined;
 		if (ownedBlobRoot && owners.get(ownedBlobRoot)?.id === instanceId) {
 			owners.delete(ownedBlobRoot);
 		}
 		ownedBlobRoot = undefined;
+		ownedSessionEphemeral = false;
+		if (rootToClean) {
+			try {
+				rmSync(rootToClean, { recursive: true, force: true });
+			} catch {}
+		}
 	});
 
 	pi.on("before_agent_start", () => {
 		if (!config.enabled) return;
-		open = { files: new Map(), bytes: 0 };
+		open = { files: new Map(), stagedByCallId: new Map(), bytes: 0 };
 	});
 
 	pi.on("tool_call", (event, ctx) => {
 		if (!config.enabled || !blobs) return;
 		if (event.toolName !== "edit" && event.toolName !== "write") return;
 		// A continuation after the settle boundary has no fresh before_agent_start.
-		open ??= { files: new Map(), bytes: 0 };
+		open ??= { files: new Map(), stagedByCallId: new Map(), bytes: 0 };
 		// Capture is best effort: a failed snapshot must never block the tool call.
 		try {
 			const path = event.input.path;
@@ -319,24 +432,67 @@ export default function rewindExtension(pi: ExtensionAPI): void {
 			const relPath = toWorkspaceRelative(ctx.cwd, path);
 			if (relPath === undefined || open.files.has(relPath)) return;
 			const absolute = resolve(ctx.cwd, relPath);
+			const callId = typeof (event as { toolCallId?: unknown }).toolCallId === "string"
+				? (event as { toolCallId: string }).toolCallId
+				: undefined;
+			const recordCapture = (snapshot: SnapshotFile, addedBytes: number) => {
+				open!.files.set(relPath, snapshot);
+				open!.bytes += addedBytes;
+				if (callId) {
+					open!.stagedByCallId.set(callId, { relPath, snapshot, addedBytes });
+				}
+			};
 			if (!existsSync(absolute)) {
-				open.files.set(relPath, { path: relPath, hash: "", existed: false });
+				recordCapture({ path: relPath, hash: "", existed: false }, 0);
 				return;
 			}
 			if (!isRestorableFile(absolute)) return;
 			const size = statSync(absolute).size;
 			if (size > config.maxFileBytes) {
-				open.files.set(relPath, { path: relPath, hash: "", existed: true, skipped: "too-large" });
+				recordCapture({ path: relPath, hash: "", existed: true, skipped: "too-large" }, 0);
 				return;
 			}
 			if (open.bytes + size > config.maxBytes) {
-				open.files.set(relPath, { path: relPath, hash: "", existed: true, skipped: "over-budget" });
+				recordCapture({ path: relPath, hash: "", existed: true, skipped: "over-budget" }, 0);
 				return;
 			}
-			open.files.set(relPath, { path: relPath, hash: blobs.put(readFileSync(absolute)), existed: true });
-			open.bytes += size;
+			recordCapture({ path: relPath, hash: blobs.put(readFileSync(absolute)), existed: true }, size);
 		} catch {
 			// Ignore unreadable or unwritable paths.
+		}
+	});
+
+	pi.on("tool_execution_end", (event, ctx) => {
+		if (!open || !blobs) return;
+		const callId = (event as { toolCallId?: unknown }).toolCallId;
+		if (typeof callId !== "string") return;
+		const staged = open.stagedByCallId.get(callId);
+		if (!staged) return;
+		open.stagedByCallId.delete(callId);
+		if (!event.isError) return;
+
+		// Blocked, cancelled, or validation-failed tool calls leave the target file unchanged;
+		// roll back the staged capture so `/rewind` never deletes or overwrites untouched user files.
+		try {
+			const absolute = resolve(ctx.cwd, staged.relPath);
+			const existsNow = existsSync(absolute);
+			let unchanged = false;
+			if (!staged.snapshot.existed) {
+				unchanged = !existsNow;
+			} else if (!staged.snapshot.skipped && existsNow && isRestorableFile(absolute)) {
+				const sizeNow = statSync(absolute).size;
+				if (sizeNow <= config.maxFileBytes) {
+					unchanged = sha256(readFileSync(absolute)) === staged.snapshot.hash;
+				}
+			} else if (staged.snapshot.skipped && existsNow) {
+				unchanged = true;
+			}
+			if (unchanged && open.files.get(staged.relPath) === staged.snapshot) {
+				open.files.delete(staged.relPath);
+				open.bytes = Math.max(0, open.bytes - staged.addedBytes);
+			}
+		} catch {
+			// Keep staged snapshot if post-error verification fails.
 		}
 	});
 
@@ -359,10 +515,13 @@ export default function rewindExtension(pi: ExtensionAPI): void {
 		return checkpoint;
 	};
 
-	pi.on("agent_before_settle", (_event, ctx) => {
+	pi.on("agent_before_settle", (event, ctx) => {
 		const checkpoint = buildCheckpoint(ctx);
 		if (!checkpoint) return;
-		return { entries: [{ type: "custom", customType: REWIND_ENTRY_TYPE, data: checkpoint }] };
+		const existing = Array.isArray((event as { entries?: unknown[] }).entries)
+			? ((event as { entries: unknown[] }).entries as Array<{ type: "custom"; customType: string; data: unknown }>)
+			: [];
+		return { entries: [...existing, { type: "custom", customType: REWIND_ENTRY_TYPE, data: checkpoint }] };
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
@@ -382,6 +541,10 @@ export default function rewindExtension(pi: ExtensionAPI): void {
 				);
 				return;
 			}
+			if (typeof ctx.isIdle === "function" && !ctx.isIdle()) {
+				notify(ctx, "Wait for the current response to finish before rewinding.", "warning");
+				return;
+			}
 			if (checkpoints.length === 0) {
 				notify(ctx, "No file checkpoints in this session yet. Checkpoints are created when pi edits files.", "info");
 				return;
@@ -390,30 +553,42 @@ export default function rewindExtension(pi: ExtensionAPI): void {
 				notify(ctx, `File checkpoints: ${checkpoints.length}`, "info");
 				return;
 			}
-			const ordered = [...checkpoints].reverse();
-			const prompts = new Map(ordered.map((checkpoint) => [checkpoint, promptPreview(ctx, checkpoint.entryId)]));
-			const stats = blobs ? summarizeCheckpoints(ctx.cwd, checkpoints, blobs) : undefined;
-			const target = await pickTarget(ctx, ordered, prompts, stats);
-			if (!target) return;
-			const action = await ctx.ui.select(label(target, 0, prompts.get(target), stats?.get(target)), [...ACTIONS]);
-			if (!action || action === "Never mind") return;
-
-			const restoreCode = action !== "Restore conversation only";
-			const restoreConversation = action !== "Restore code only";
-			if (restoreCode && blobs) {
-				const report = applyRestore(ctx.cwd, planRestore(checkpoints, target), blobs);
-				const incomplete = report.missing.length > 0 || report.unrestorable.length > 0;
-				notify(ctx, describe(report), incomplete ? "warning" : "info");
-			}
-			if (restoreConversation) {
-				try {
-					const result = await ctx.navigateTree(target.entryId);
-					if (result.cancelled) {
-						notify(ctx, restoreCode ? "Code restored, but the conversation rewind was cancelled." : "Conversation rewind cancelled.", "warning");
-					}
-				} catch (error) {
-					notify(ctx, `Conversation rewind failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+			if (pickerOpen) return;
+			pickerOpen = true;
+			try {
+				const ordered = [...checkpoints].reverse();
+				const prompts = new Map(ordered.map((checkpoint) => [checkpoint, promptPreview(ctx, checkpoint.entryId)]));
+				const stats = blobs ? summarizeCheckpoints(ctx.cwd, checkpoints, blobs, config.maxFileBytes) : undefined;
+				const target = await pickTarget(ctx, ordered, prompts, stats);
+				if (!target || !isContextAlive(ctx)) return;
+				const action = await ctx.ui.select(label(target, 0, prompts.get(target), stats?.get(target)), [...ACTIONS]);
+				if (!action || action === "Never mind" || !isContextAlive(ctx)) return;
+				if (typeof ctx.isIdle === "function" && !ctx.isIdle()) {
+					notify(ctx, "Session became busy; run /rewind again once the response finishes.", "warning");
+					return;
 				}
+
+				const restoreCode = action !== "Restore conversation only";
+				const restoreConversation = action !== "Restore code only";
+				if (restoreConversation) {
+					try {
+						const result = await ctx.navigateTree(target.entryId);
+						if (result.cancelled) {
+							notify(ctx, "Conversation rewind cancelled; files left untouched.", "warning");
+							return;
+						}
+					} catch (error) {
+						notify(ctx, `Conversation rewind failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+						return;
+					}
+				}
+				if (restoreCode && blobs && isContextAlive(ctx)) {
+					const report = applyRestore(ctx.cwd, planRestore(checkpoints, target), blobs);
+					const incomplete = report.missing.length > 0 || report.unrestorable.length > 0;
+					notify(ctx, describe(report), incomplete ? "warning" : "info");
+				}
+			} finally {
+				pickerOpen = false;
 			}
 		},
 	});

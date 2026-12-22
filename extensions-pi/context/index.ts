@@ -9,6 +9,7 @@
  *   directly inside Pi's scrollable message panel (never sent to the LLM).
  */
 
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type {
@@ -451,6 +452,14 @@ export function collectSystemSections(
 
 	if (!sawSystemMessage) {
 		// Turn 0 (no transcript system message yet): reconstruct from live options.
+		if (opts.forceSystemPrompt !== undefined) {
+			return {
+				systemTokens: textTokens(opts.forceSystemPrompt),
+				memoryTokens: 0,
+				skillsTokens: 0,
+				mcpInstructionsTokens: 0,
+			};
+		}
 		const fullTokens = textTokens(ctx.getSystemPrompt());
 		const contextFiles = opts.contextFiles ?? [];
 		const memoryTokens = contextFiles.length > 0 ? textTokens(renderProjectContextXml(contextFiles)) : 0;
@@ -673,6 +682,14 @@ export async function collectReport(
 		});
 	}
 
+	const skillsCategory = stats.find((stat) => stat.label === "Skills");
+	const skills =
+		rawSkills.length === 0
+			? []
+			: skillsCategory
+				? rawSkills
+				: rawSkills.map((skill) => ({ ...skill, tokens: 0, approx: false }));
+
 	const free = Math.max(0, window - used - compaction.bufferTokens);
 	const modelId = model ? model.id : "no model selected";
 	const modelLabel = model ? `${model.provider}/${model.id}` : "no model selected";
@@ -691,14 +708,14 @@ export async function collectReport(
 		stats,
 		messages: allocatedMessages,
 		files,
-		skills: rawSkills,
+		skills,
 		systemTools,
 		mcpTools,
 		counts: {
 			systemTools: systemTools.length,
 			mcpTools: mcpTools.length,
 			memoryFiles: files.length,
-			skills: rawSkills.length,
+			skills: skills.length,
 		},
 		flags,
 	};
@@ -1162,9 +1179,19 @@ export function renderLines(
 // ---------------------------------------------------------------------------
 
 export const CONTEXT_ENTRY_TYPE = "context-usage";
+const MAX_RETAINED_REPORTS = 64;
 
 interface ContextEntryRef {
-	id: number;
+	id: string | number;
+}
+
+function isContextAlive(ctx: ExtensionCommandContext): boolean {
+	try {
+		void ctx.hasUI;
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 function createMessagePanelComponent(report: ContextReport, theme: Theme): Component {
@@ -1192,6 +1219,12 @@ function pickFittingText(width: number, candidates: string[]): string {
 
 function openInlinePanel(ctx: ExtensionCommandContext, report: ContextReport): Promise<"close" | "expand"> {
 	return ctx.ui.custom<"close" | "expand">((_tui, theme, _keybindings, done) => {
+		let finished = false;
+		const finish = (action: "close" | "expand") => {
+			if (finished) return;
+			finished = true;
+			done(action);
+		};
 		const topContainer = new Container();
 		topContainer.addChild(new Spacer(1));
 		topContainer.addChild(new DynamicBorder((s: string) => theme.fg("border", s)));
@@ -1225,15 +1258,17 @@ function openInlinePanel(ctx: ExtensionCommandContext, report: ContextReport): P
 					matchesKey(data, "shift+q") ||
 					matchesKey(data, "ctrl+c")
 				) {
-					done("close");
+					finish("close");
 					return;
 				}
 
 				if (matchesKey(data, "a") || matchesKey(data, "shift+a") || matchesKey(data, "tab")) {
-					done("expand");
+					finish("expand");
 				}
 			},
-			dispose(): void {},
+			dispose(): void {
+				finish("close");
+			},
 		};
 	});
 }
@@ -1243,20 +1278,35 @@ function openInlinePanel(ctx: ExtensionCommandContext, report: ContextReport): P
 // ---------------------------------------------------------------------------
 
 export default function contextExtension(pi: ExtensionAPI) {
-	// Keep expanded snapshots in process memory only so TUI message-panel entries
-	// never bloat persisted session JSONL or re-render stale dumps on /resume.
-	const reportsById = new Map<number, ContextReport>();
-	let nextReportId = 1;
+	// Keep expanded snapshots in process memory only (keyed by randomUUID so `/reload`, `/resume`,
+	// and `/fork` never collide with historical entry IDs) so TUI message-panel entries never bloat
+	// persisted session JSONL or re-render stale dumps on /resume.
+	const reportsById: Map<string | number, ContextReport> = ((
+		globalThis as { __piContextReports?: Map<string | number, ContextReport> }
+	).__piContextReports ??= new Map());
 
 	const appendToMessagePanel = (report: ContextReport): void => {
-		const id = nextReportId++;
+		const id = randomUUID();
 		reportsById.set(id, report);
+		while (reportsById.size > MAX_RETAINED_REPORTS) {
+			const oldest = reportsById.keys().next().value;
+			if (oldest === undefined) break;
+			reportsById.delete(oldest);
+		}
 		pi.appendEntry<ContextEntryRef>(CONTEXT_ENTRY_TYPE, { id });
 	};
 
+	if (typeof pi.on === "function") {
+		pi.on("session_shutdown", (event) => {
+			if (event.reason !== "reload") {
+				reportsById.clear();
+			}
+		});
+	}
+
 	pi.registerEntryRenderer<ContextEntryRef>(CONTEXT_ENTRY_TYPE, (entry, _options, theme) => {
 		const id = entry.data?.id;
-		const report = typeof id === "number" ? reportsById.get(id) : undefined;
+		const report = typeof id === "string" || typeof id === "number" ? reportsById.get(id) : undefined;
 		if (!report) return undefined;
 		return createMessagePanelComponent(report, theme);
 	});
@@ -1273,6 +1323,7 @@ export default function contextExtension(pi: ExtensionAPI) {
 				const rawArgs = args ?? "";
 				const flags = parseContextFlags(rawArgs);
 				const report = await collectReport(ctx, pi, flags, rawArgs);
+				if (!isContextAlive(ctx)) return;
 
 				if (ctx.mode === "tui" && ctx.hasUI) {
 					if (hasExpandedDetails(report.flags)) {
@@ -1280,8 +1331,11 @@ export default function contextExtension(pi: ExtensionAPI) {
 						return;
 					}
 					const action = await openInlinePanel(ctx, report);
-					if (action === "expand") {
-						appendToMessagePanel(withAllFlags(report, true));
+					if (action === "expand" && isContextAlive(ctx)) {
+						const expanded = await collectReport(ctx, pi, parseContextFlags("all"), "all");
+						if (isContextAlive(ctx)) {
+							appendToMessagePanel(expanded);
+						}
 					}
 					return;
 				}
@@ -1293,7 +1347,14 @@ export default function contextExtension(pi: ExtensionAPI) {
 					console.log(text);
 				}
 			} catch (error) {
-				ctx.ui.notify(`/context failed: ${(error as Error).message}`, "error");
+				const message = error instanceof Error ? error.message : String(error);
+				try {
+					if (ctx.hasUI) {
+						ctx.ui.notify(`/context failed: ${message}`, "error");
+					}
+				} catch {
+					// Ignore stale context after reload or session replacement.
+				}
 			}
 		},
 	});

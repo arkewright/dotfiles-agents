@@ -54,29 +54,32 @@ function compile(source: string, output: string): Promise<void> {
 	});
 }
 
-/** Path of the built landlock-exec helper, compiling it once per source revision. */
-export function landlockExec(): Promise<string> {
+/** Path of the built landlock-exec helper, compiling it once per source revision and cache root. */
+export async function landlockExec(): Promise<string> {
 	const hash = createHash("sha256").update(readFileSync(HELPER_SOURCE)).digest("hex").slice(0, 16);
-	let built = helperState.built.get(hash);
-	if (!built) {
-		const dir = join(cacheHome(), "pi", "sandbox", hash);
-		const binary = join(dir, "landlock-exec");
-		built = (async () => {
-			if (existsSync(binary)) return binary;
-			mkdirSync(dir, { recursive: true, mode: 0o700 });
-			// Build under a unique name and rename, so concurrent pi processes never see a partial file.
-			const partial = `${binary}.${process.pid}.tmp`;
-			try {
-				await compile(HELPER_SOURCE, partial);
-				renameSync(partial, binary);
-			} finally {
-				rmSync(partial, { force: true });
-			}
-			return binary;
-		})();
-		built.catch(() => helperState.built.delete(hash));
-		helperState.built.set(hash, built);
+	const dir = join(cacheHome(), "pi", "sandbox", hash);
+	const binary = join(dir, "landlock-exec");
+	let built = helperState.built.get(binary);
+	if (built) {
+		const cachedPath = await built;
+		if (existsSync(cachedPath)) return cachedPath;
+		helperState.built.delete(binary);
 	}
+	built = (async () => {
+		if (existsSync(binary)) return binary;
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		// Build under a unique name and rename, so concurrent pi processes never see a partial file.
+		const partial = `${binary}.${process.pid}.tmp`;
+		try {
+			await compile(HELPER_SOURCE, partial);
+			renameSync(partial, binary);
+		} finally {
+			rmSync(partial, { force: true });
+		}
+		return binary;
+	})();
+	built.catch(() => helperState.built.delete(binary));
+	helperState.built.set(binary, built);
 	return built;
 }
 

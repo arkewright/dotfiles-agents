@@ -159,6 +159,7 @@ export function createTmuxJobsWidget(options: {
 	const feedbackMs = options.copyFeedbackMs ?? 2_000;
 	let feedback: { kind: "copied" | "error"; text: string } | undefined;
 	let feedbackTimer: NodeJS.Timeout | undefined;
+	let disposed = false;
 
 	const clearFeedbackTimer = () => {
 		if (feedbackTimer) clearTimeout(feedbackTimer);
@@ -166,11 +167,13 @@ export function createTmuxJobsWidget(options: {
 	};
 
 	const setFeedback = (next: { kind: "copied" | "error"; text: string }) => {
+		if (disposed) return;
 		clearFeedbackTimer();
 		feedback = next;
 		options.requestRender();
 		feedbackTimer = setTimeout(() => {
 			feedbackTimer = undefined;
+			if (disposed) return;
 			feedback = undefined;
 			options.requestRender();
 		}, feedbackMs);
@@ -230,6 +233,7 @@ export function createTmuxJobsWidget(options: {
 		invalidate: () => region.invalidate(),
 		handleMouse: (event) => region.handleMouse(event),
 		dispose() {
+			disposed = true;
 			clearFeedbackTimer();
 		},
 	};

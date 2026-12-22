@@ -93,7 +93,7 @@ export class ReviewModal implements Component {
 		if (this.now() - this.openedAt < ARM_DELAY_MS) return;
 		if (matchesKey(data, Key.enter) || data === "y" || data === "Y") this.finish({ kind: "approve" });
 		else if ((data === "a" || data === "A") && this.request.always) this.finish({ kind: "always" });
-		else if (matchesKey(data, Key.escape) || data === "n" || data === "N") this.finish({ kind: "deny" });
+		else if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c")) || data === "n" || data === "N") this.finish({ kind: "deny" });
 		else if (data === "f" || data === "F") this.finish("feedback");
 	}
 

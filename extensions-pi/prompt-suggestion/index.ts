@@ -79,7 +79,7 @@ function findUtilityModel(pi: ExtensionAPI): UtilityModelProviderLite | undefine
 function isTuiContext(ctx: ExtensionContext | undefined): ctx is ExtensionContext {
 	if (!ctx) return false;
 	try {
-		return ctx.mode === "tui";
+		return ctx.mode === "tui" && ctx.hasUI !== false;
 	} catch {
 		return false;
 	}
@@ -98,13 +98,22 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 	let requestVersion = 0;
 	let inFlightController: AbortController | undefined;
 	let slashCheckTimer: ReturnType<typeof setTimeout> | undefined;
+	let installImmediate: ReturnType<typeof setImmediate> | undefined;
 	let activeTui: TUI | undefined;
+	let activeEditor: DecoratableEditor | undefined;
 	let disposed = false;
 
 	function clearSlashCheckTimer(): void {
 		if (slashCheckTimer !== undefined) {
 			clearTimeout(slashCheckTimer);
 			slashCheckTimer = undefined;
+		}
+	}
+
+	function clearInstallImmediate(): void {
+		if (installImmediate !== undefined) {
+			clearImmediate(installImmediate);
+			installImmediate = undefined;
 		}
 	}
 
@@ -159,6 +168,7 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 			const base: DecoratableEditor = previousFactory
 				? previousFactory(tui, editorTheme, keybindings)
 				: new CustomEditor(tui, editorTheme, keybindings, { embedWorkingStatus: true });
+			activeEditor = base;
 
 			return decorateEditorWithPlaceholder(base, {
 				cursorMarker: CURSOR_MARKER,
@@ -180,6 +190,12 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 				},
 				requestRender: () => tui.requestRender(),
 				getTerminalRows: () => tui.terminal?.rows,
+				onTextChange: (text) => {
+					if (disposed) return;
+					if (text.length > 0 && inFlightController) {
+						cancelPendingAndClear(false);
+					}
+				},
 				onSubmit: (text) => {
 					if (disposed) return;
 					const trimmed = text.trim();
@@ -210,15 +226,22 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		disposed = false;
+		clearInstallImmediate();
 		cancelPendingAndClear(false);
 		if (!isTuiContext(ctx)) return;
 		ensureEditorInstalled(ctx);
-		// Re-check after all synchronous `session_start` handlers complete in case a sibling
+		// Re-check after all `session_start` handlers complete in case a sibling
 		// extension loaded later in `readdirSync` order (such as `prompt-stash`) replaced the editor.
 		queueMicrotask(() => {
 			if (disposed) return;
 			ensureEditorInstalled(ctx);
 		});
+		installImmediate = setImmediate(() => {
+			installImmediate = undefined;
+			if (disposed) return;
+			ensureEditorInstalled(ctx);
+		});
+		installImmediate.unref?.();
 	});
 
 	pi.on("resources_discover", (_event, ctx) => {
@@ -252,6 +275,16 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 		cancelPendingAndClear();
 	});
 
+	pi.on("session_before_compact", (_event, ctx) => {
+		if (!isTuiContext(ctx)) return;
+		cancelPendingAndClear();
+	});
+
+	pi.on("session_compact", (_event, ctx) => {
+		if (!isTuiContext(ctx)) return;
+		cancelPendingAndClear();
+	});
+
 	pi.on("session_before_switch", (_event, ctx) => {
 		if (!isTuiContext(ctx)) return;
 		cancelPendingAndClear();
@@ -264,8 +297,10 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", () => {
 		disposed = true;
+		clearInstallImmediate();
 		cancelPendingAndClear(false);
 		activeTui = undefined;
+		activeEditor = undefined;
 	});
 
 	pi.on("agent_settled", (event, ctx) => {
@@ -324,6 +359,7 @@ export default function promptSuggestionExtension(pi: ExtensionAPI): void {
 				const suggestion = cleanSuggestionText(result.text);
 				if (!suggestion) return;
 				ensureEditorInstalled(ctx);
+				if (activeEditor && activeEditor.getText() !== "") return;
 				currentSuggestion = suggestion;
 				requestRenderSafe();
 			})

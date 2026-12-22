@@ -46,6 +46,7 @@ export interface AgentBusRenamedEvent {
 export interface AgentBusProvider {
 	getBus(): string;
 	getName(): string;
+	isExplicitName?(): boolean;
 	listPeers(): PeerRecord[];
 	send(to: string, message: string): SendMailResult;
 	rename(newName: string): string;
@@ -58,24 +59,51 @@ interface BusOwner {
 	isAlive: () => boolean;
 }
 
+interface InFlightMailEntry {
+	sessionId: string | undefined;
+	mail: MailMessage;
+}
+
 interface GlobalBusState {
 	client: AgentBusClient | undefined;
 	deliver: (mail: MailMessage) => void;
 	owner: BusOwner | undefined;
 	exitHookInstalled: boolean;
+	killed: boolean;
+	explicitName: boolean;
+	inFlightMail: Map<string, InFlightMailEntry>;
+	reloadOrphanTimer: ReturnType<typeof setTimeout> | undefined;
 }
 
 const COMPACT_RESUME_DELAY_MS = 50;
+const TREE_HOLD_MAX_MS = 60_000;
+const RELOAD_ORPHAN_TIMEOUT_MS = 15_000;
+
+const unboundDeliver = (): never => {
+	throw new Error("Agent bus runtime is not bound.");
+};
+
+function mailKey(mail: Pick<MailMessage, "id" | "seq">): string {
+	return `${mail.id}:${mail.seq}`;
+}
 
 function getGlobalState(): GlobalBusState {
 	const holder = globalThis as { __piAgentBus?: GlobalBusState };
 	if (!holder.__piAgentBus) {
 		holder.__piAgentBus = {
 			client: undefined,
-			deliver: () => {},
+			deliver: unboundDeliver,
 			owner: undefined,
 			exitHookInstalled: false,
+			killed: false,
+			explicitName: false,
+			inFlightMail: new Map(),
+			reloadOrphanTimer: undefined,
 		};
+	} else {
+		holder.__piAgentBus.inFlightMail ??= new Map();
+		holder.__piAgentBus.killed ??= false;
+		holder.__piAgentBus.explicitName ??= false;
 	}
 	if (!holder.__piAgentBus.exitHookInstalled) {
 		holder.__piAgentBus.exitHookInstalled = true;
@@ -96,13 +124,16 @@ function modelLabel(ctx: ExtensionContext): string | undefined {
 }
 
 function notify(ctx: ExtensionContext | undefined, text: string, level: "info" | "warning" | "error" = "info"): void {
-	try {
-		if (ctx?.hasUI) {
-			ctx.ui.notify(text, level);
+	if (ctx) {
+		try {
+			if (ctx.hasUI) {
+				ctx.ui.notify(text, level);
+				return;
+			}
+		} catch {
+			// Stale context after reload, session replacement, or disposal.
 			return;
 		}
-	} catch {
-		// Stale context after reload, session replacement, or disposal.
 	}
 	if (level === "info") console.log(text);
 	else console.error(text);
@@ -166,8 +197,24 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	const globalState = getGlobalState();
 	const instanceId = Symbol("agent-bus-instance");
 	let activeCtx: ExtensionContext | undefined;
+	let secondary = false;
 	let running = false;
 	let compacting = false;
+	let treeHoldTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const clearTreeHoldTimer = (): void => {
+		if (treeHoldTimer !== undefined) {
+			clearTimeout(treeHoldTimer);
+			treeHoldTimer = undefined;
+		}
+	};
+
+	const clearReloadOrphanTimer = (): void => {
+		if (globalState.reloadOrphanTimer !== undefined) {
+			clearTimeout(globalState.reloadOrphanTimer);
+			globalState.reloadOrphanTimer = undefined;
+		}
+	};
 
 	const hasOtherLiveOwner = (): boolean => {
 		const current = globalState.owner;
@@ -178,26 +225,59 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	};
 
 	/** True when an in-process side session (e.g. /btw) loaded extensions while the main session is active. */
-	const isSecondary = (): boolean => hasOtherLiveOwner();
+	const isSecondary = (): boolean => secondary || hasOtherLiveOwner();
+
+	const currentSessionId = (): string | undefined => {
+		try {
+			return activeCtx?.sessionManager.getSessionId();
+		} catch {
+			return undefined;
+		}
+	};
+
+	const requeueUnconfirmedMail = (sessionId: string | undefined): void => {
+		const client = globalState.client;
+		for (const [key, entry] of [...globalState.inFlightMail.entries()]) {
+			globalState.inFlightMail.delete(key);
+			if (client && !client.closed && entry.sessionId === sessionId) {
+				try {
+					client.requeue(entry.mail);
+				} catch {
+					// Best-effort requeue.
+				}
+			}
+		}
+	};
 
 	const defaultDeliver = (mail: MailMessage) => {
-		pi.sendMessage(
-			{
-				customType: "agent-mail",
-				content: formatIncomingMail(mail),
-				display: true,
-				details: mail,
-			},
-			{ triggerTurn: true, deliverAs: "steer" },
-		);
+		if (!isContextAlive(activeCtx)) {
+			throw new Error("Agent bus session context is stale.");
+		}
+		const sessionId = currentSessionId();
+		const key = mailKey(mail);
+		globalState.inFlightMail.set(key, { sessionId, mail });
+		try {
+			pi.sendMessage(
+				{
+					customType: "agent-mail",
+					content: formatIncomingMail(mail),
+					display: true,
+					details: mail,
+				},
+				{ triggerTurn: true, deliverAs: "steer" },
+			);
+		} catch (error) {
+			globalState.inFlightMail.delete(key);
+			throw error;
+		}
 	};
-	if (!hasOtherLiveOwner()) {
-		globalState.deliver = defaultDeliver;
-	}
 
 	pi.registerMessageRenderer("agent-mail", createAgentMailMessageRenderer());
 
 	function ensureClient(ctx: ExtensionContext): AgentBusClient {
+		if (globalState.killed) {
+			throw new Error("Agent bus was shut down by agent_kill.");
+		}
 		const root = busRootDir();
 		let client = globalState.client;
 		if (client && !client.closed && client.rootDir === root) {
@@ -227,6 +307,7 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 
 		const requestedName = readFlagString(pi, AGENT_NAME_FLAG, AGENT_NAME_ENV);
 		const validRequestedName = requestedName && isValidAgentName(requestedName) ? requestedName : undefined;
+		globalState.explicitName = Boolean(validRequestedName);
 		if (requestedName && !validRequestedName) {
 			notify(
 				ctx,
@@ -253,6 +334,9 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	}
 
 	function requireClient(ctx?: ExtensionContext): AgentBusClient {
+		if (globalState.killed) {
+			throw new Error("Agent bus was shut down by agent_kill.");
+		}
 		if (ctx) return ensureClient(ctx);
 		const existing = globalState.client;
 		if (existing && !existing.closed && existing.rootDir === busRootDir()) return existing;
@@ -270,6 +354,7 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	function renameClient(client: AgentBusClient, newName: string): { oldName: string; newName: string } {
 		const oldName = client.name;
 		const updated = client.rename(newName);
+		globalState.explicitName = true;
 		if (updated !== oldName) {
 			pi.events.emit(AGENT_BUS_RENAMED_CHANNEL, {
 				bus: client.bus,
@@ -283,6 +368,7 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	const provider: AgentBusProvider = {
 		getBus: () => requireClient().bus,
 		getName: () => requireClient().name,
+		isExplicitName: () => globalState.explicitName,
 		listPeers: () => requireClient().listPeers(),
 		send: (to, message) => requireClient().send(to, message),
 		rename: (newName) => renameClient(requireClient(), newName).newName,
@@ -293,13 +379,18 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
-		if (isSecondary()) return;
+		secondary = hasOtherLiveOwner();
+		if (secondary) return;
+		clearReloadOrphanTimer();
+		clearTreeHoldTimer();
+		globalState.killed = false;
 		activeCtx = ctx;
 		globalState.owner = { id: instanceId, isAlive: () => isContextAlive(activeCtx) };
 		globalState.deliver = defaultDeliver;
 		running = false;
 		compacting = false;
 		const client = ensureClient(ctx);
+		requeueUnconfirmedMail(ctx.sessionManager.getSessionId());
 		// Resume any hold left from a previous /reload, /new, /resume, or /fork.
 		client.resume("reloading", 0);
 		client.resume("compacting", 0);
@@ -307,12 +398,23 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 		client.drain();
 	});
 
+	pi.on("message_end", (event) => {
+		if (isSecondary()) return;
+		const msg = event.message as { role?: unknown; customType?: unknown; details?: Partial<MailMessage> };
+		if (msg.role === "custom" && msg.customType === "agent-mail" && msg.details?.id !== undefined && msg.details?.seq !== undefined) {
+			globalState.inFlightMail.delete(mailKey({ id: msg.details.id, seq: msg.details.seq }));
+		}
+	});
+
 	pi.on("before_agent_start", (event, ctx) => {
 		const client = isSecondary()
 			? (globalState.client && !globalState.client.closed ? globalState.client : undefined)
 			: (() => {
 					activeCtx = ctx;
-					return ensureClient(ctx);
+					const c = ensureClient(ctx);
+					clearTreeHoldTimer();
+					c.resume("tree", 0);
+					return c;
 				})();
 		if (!client) return;
 		const text = busGuideline(client);
@@ -324,7 +426,10 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 		if (isSecondary()) return;
 		activeCtx = ctx;
 		running = true;
-		if (!compacting) ensureClient(ctx).updateMeta({ status: "busy" });
+		clearTreeHoldTimer();
+		const client = ensureClient(ctx);
+		client.resume("tree", 0);
+		if (!compacting) client.updateMeta({ status: "busy" });
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
@@ -334,6 +439,10 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 		const client = globalState.client;
 		if (client && !client.closed && !compacting) {
 			client.updateMeta({ status: "idle" });
+		}
+		if (globalState.inFlightMail.size > 0 && client && !client.closed) {
+			requeueUnconfirmedMail(ctx.sessionManager.getSessionId());
+			if (!compacting) client.drain();
 		}
 	});
 
@@ -378,32 +487,64 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	pi.on("session_compact", (_event, ctx) => finishCompaction(ctx));
 	pi.on("session_compact_failed", (_event, ctx) => finishCompaction(ctx));
 
-	pi.on("session_before_tree", (_event, ctx) => {
+	pi.on("session_before_tree", (event, ctx) => {
 		if (isSecondary()) return;
 		activeCtx = ctx;
-		ensureClient(ctx).pause("tree");
+		const client = ensureClient(ctx);
+		client.pause("tree");
+		clearTreeHoldTimer();
+		const releaseTreeHold = () => {
+			clearTreeHoldTimer();
+			if (!client.closed) client.resume("tree", 0);
+		};
+		event.signal?.addEventListener("abort", releaseTreeHold, { once: true });
+		treeHoldTimer = setTimeout(releaseTreeHold, TREE_HOLD_MAX_MS);
+		treeHoldTimer.unref?.();
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
 		if (isSecondary()) return;
 		activeCtx = ctx;
+		clearTreeHoldTimer();
 		const client = globalState.client;
 		if (client && !client.closed) client.resume("tree", 0);
 	});
 
 	pi.on("session_shutdown", (event) => {
 		if (isSecondary()) return;
+		const shuttingSessionId = currentSessionId();
+		clearTreeHoldTimer();
 		activeCtx = undefined;
 		if (globalState.owner?.id === instanceId) globalState.owner = undefined;
+		if (globalState.deliver === defaultDeliver) globalState.deliver = unboundDeliver;
 		const client = globalState.client;
-		if (!client || client.closed) return;
+		if (!client || client.closed) {
+			globalState.inFlightMail.clear();
+			return;
+		}
 		if (event.reason === "quit") {
+			clearReloadOrphanTimer();
+			globalState.inFlightMail.clear();
 			client.pause("shutting-down");
 			client.close();
 			globalState.client = undefined;
 		} else {
 			// Keep the claimed agent name across /reload, /new, /resume, and /fork while holding mail.
 			client.pause("reloading");
+			if (event.reason === "reload") {
+				requeueUnconfirmedMail(shuttingSessionId);
+			} else {
+				globalState.inFlightMail.clear();
+			}
+			clearReloadOrphanTimer();
+			globalState.reloadOrphanTimer = setTimeout(() => {
+				globalState.reloadOrphanTimer = undefined;
+				if (!globalState.owner && globalState.client === client && !client.closed) {
+					client.close();
+					globalState.client = undefined;
+				}
+			}, RELOAD_ORPHAN_TIMEOUT_MS);
+			globalState.reloadOrphanTimer.unref?.();
 		}
 	});
 
@@ -442,8 +583,8 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 		}),
 		...createAgentToolRenderers("send"),
 		async execute(_toolCallId, params: { to: string; message: string }, _signal, _onUpdate, ctx: ExtensionToolContext) {
-			activeCtx = ctx;
-			const client = ensureClient(ctx);
+			if (!isSecondary()) activeCtx = ctx;
+			const client = isSecondary() ? requireClient() : ensureClient(ctx);
 			const result = client.send(params.to, params.message);
 			if (result.delivered.length === 0) {
 				const text = `No other agents are online on bus ${JSON.stringify(client.bus)}; broadcast not sent.`;
@@ -488,6 +629,9 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 		}),
 		...createAgentToolRenderers("rename"),
 		async execute(_toolCallId, params: { name: string }, _signal, _onUpdate, ctx: ExtensionToolContext) {
+			if (isSecondary()) {
+				throw new Error("agent_rename cannot be called from a secondary side session.");
+			}
 			activeCtx = ctx;
 			const client = ensureClient(ctx);
 			const { oldName, newName } = renameClient(client, params.name);
@@ -511,6 +655,7 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "agent_kill",
 		label: "agent_kill",
+		executionMode: "sequential",
 		description:
 			"Gracefully terminate THIS Pi agent process itself. Unregisters from the agent bus, stops " +
 			"accepting incoming messages, and requests Pi shutdown. Call only when your assigned work is " +
@@ -520,16 +665,23 @@ export default function agentBusExtension(pi: ExtensionAPI): void {
 		}),
 		...createAgentToolRenderers("kill"),
 		async execute(_toolCallId, params: { reason?: string }, _signal, _onUpdate, ctx: ExtensionToolContext) {
+			if (isSecondary()) {
+				throw new Error("agent_kill cannot be called from a secondary side session.");
+			}
 			activeCtx = ctx;
 			const client = ensureClient(ctx);
 			const myName = client.name;
 			const myBus = client.bus;
 			const reason = params.reason?.trim() || undefined;
 
-			// Immediately unregister so peers stop routing mail to this exiting agent.
+			// Immediately unregister and mark killed so sibling/subsequent calls never resurrect the peer.
+			globalState.killed = true;
+			globalState.inFlightMail.clear();
+			clearReloadOrphanTimer();
 			client.pause("shutting-down");
 			client.close();
 			if (globalState.client === client) globalState.client = undefined;
+			activeCtx = undefined;
 
 			ctx.shutdown();
 			// In interactive/RPC modes, abort after returning the tool result so Pi skips an

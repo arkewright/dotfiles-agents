@@ -100,6 +100,31 @@ function ensurePrivateDir(path: string): void {
 }
 
 const MAX_UNIX_SOCKET_BYTES = 100;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+interface SandboxExitState {
+	proxyDirs: Set<string>;
+	reapGroups: Set<number>;
+}
+
+const exitState: SandboxExitState = ((globalThis as { __piSandboxExitState?: SandboxExitState }).__piSandboxExitState ??=
+	(() => {
+		const state: SandboxExitState = {
+			proxyDirs: new Set(),
+			reapGroups: new Set(),
+		};
+		process.once("exit", () => {
+			for (const pgid of state.reapGroups) killGroup(pgid);
+			state.reapGroups.clear();
+			for (const dir of state.proxyDirs) {
+				try {
+					rmSync(dir, { recursive: true, force: true });
+				} catch {}
+			}
+			state.proxyDirs.clear();
+		});
+		return state;
+	})());
 
 function proxyRoot(): string {
 	const uid = process.getuid?.() ?? "user";
@@ -116,9 +141,11 @@ async function openProxy(): Promise<{ proxy: ProxyHandle; dir: string }> {
 	ensurePrivateDir(root);
 	const dir = join(root, randomBytes(6).toString("hex"));
 	ensurePrivateDir(dir);
+	exitState.proxyDirs.add(dir);
 	try {
 		return { proxy: await startProxy(join(dir, "proxy.sock")), dir };
 	} catch (error) {
+		exitState.proxyDirs.delete(dir);
 		rmSync(dir, { recursive: true, force: true });
 		throw error;
 	}
@@ -166,7 +193,10 @@ export async function prepareSandbox(request: SandboxRequest | undefined, cwd: s
 		command = buildSandboxCommand(policy, await gatherHostFacts(policy.writable, opened?.proxy.socketPath, scratchpad), cwd);
 	} catch (error) {
 		await opened?.proxy.close();
-		if (opened) rmSync(opened.dir, { recursive: true, force: true });
+		if (opened) {
+			exitState.proxyDirs.delete(opened.dir);
+			rmSync(opened.dir, { recursive: true, force: true });
+		}
 		throw error;
 	}
 
@@ -198,8 +228,12 @@ export async function prepareSandbox(request: SandboxRequest | undefined, cwd: s
 		dispose() {
 			disposed ??= (async () => {
 				if (!opened) return;
-				await opened.proxy.close();
-				rmSync(opened.dir, { recursive: true, force: true });
+				try {
+					await opened.proxy.close();
+				} finally {
+					exitState.proxyDirs.delete(opened.dir);
+					rmSync(opened.dir, { recursive: true, force: true });
+				}
 			})();
 			return disposed;
 		},
@@ -248,16 +282,26 @@ export function execShell(shell: ShellConfig, command: string, cwd: string, opti
 			child.stdin?.on("error", () => {});
 			child.stdin?.end(command);
 		}
+		if (reapGroup && child.pid) {
+			exitState.reapGroups.add(child.pid);
+		}
 		let timedOut = false;
 		let timer: NodeJS.Timeout | undefined;
 		const kill = () => {
 			if (child.pid) killGroup(child.pid);
 		};
-		if (timeout !== undefined && timeout > 0) {
-			timer = setTimeout(() => {
-				timedOut = true;
-				kill();
-			}, timeout * 1000);
+		if (timeout !== undefined && Number.isFinite(timeout) && timeout > 0) {
+			const deadlineAt = Date.now() + timeout * 1000;
+			const armTimeout = () => {
+				const remaining = deadlineAt - Date.now();
+				if (remaining <= 0) {
+					timedOut = true;
+					kill();
+					return;
+				}
+				timer = setTimeout(armTimeout, Math.min(remaining, MAX_TIMEOUT_MS));
+			};
+			armTimeout();
 		}
 		signal?.addEventListener("abort", kill, { once: true });
 		child.stdout?.on("data", onData);
@@ -265,6 +309,7 @@ export function execShell(shell: ShellConfig, command: string, cwd: string, opti
 		const finish = () => {
 			if (timer) clearTimeout(timer);
 			signal?.removeEventListener("abort", kill);
+			if (child.pid) exitState.reapGroups.delete(child.pid);
 		};
 		child.once("error", (error) => {
 			finish();

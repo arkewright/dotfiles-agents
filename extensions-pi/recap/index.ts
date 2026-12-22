@@ -92,8 +92,14 @@ interface OwnerSlot {
 	isAlive: () => boolean;
 }
 
-/** Tracks the primary session runtime in-process so secondary `/btw` forks stay inert. */
-const ownerRegistry: { current?: OwnerSlot } = {};
+/** Tracks the primary session runtime in-process so secondary `/btw` forks stay inert across reloads. */
+function getOwnerRegistry(): { current?: OwnerSlot } {
+	const holder = globalThis as { __piRecapOwnerRegistry?: { current?: OwnerSlot } };
+	if (!holder.__piRecapOwnerRegistry) {
+		holder.__piRecapOwnerRegistry = {};
+	}
+	return holder.__piRecapOwnerRegistry;
+}
 
 function findUtilityModel(pi: ExtensionAPI): UtilityModelProviderLite | undefined {
 	let found: UtilityModelProviderLite | undefined;
@@ -119,14 +125,18 @@ function isContextAlive(ctx: ExtensionContext | undefined): boolean {
 
 export default function recapExtension(pi: ExtensionAPI): void {
 	const instanceId = Symbol("recap-instance");
+	const ownerRegistry = getOwnerRegistry();
 	const descriptionCache = new RecapDescriptionCache();
 
 	let activeCtx: ExtensionContext | undefined;
 	let disposed = false;
+	let secondary = false;
 	let isRecapping = false;
+	let settingSessionNameInternally = false;
 	let requestSeq = 0;
 	let inFlightController: AbortController | undefined;
 	let pendingAutoImmediate: ReturnType<typeof setImmediate> | undefined;
+	let pendingInstallImmediate: ReturnType<typeof setImmediate> | undefined;
 	let lastAutoAttemptedUserKey: string | undefined;
 
 	const hasOtherLiveOwner = (): boolean => {
@@ -137,7 +147,7 @@ export default function recapExtension(pi: ExtensionAPI): void {
 		return false;
 	};
 
-	const isSecondary = (): boolean => hasOtherLiveOwner();
+	const isSecondary = (): boolean => secondary || hasOtherLiveOwner();
 
 	const claimOwnershipIfPrimary = (): boolean => {
 		if (hasOtherLiveOwner()) return false;
@@ -148,12 +158,28 @@ export default function recapExtension(pi: ExtensionAPI): void {
 		return true;
 	};
 
+	function cancelInFlightRecap(syncUi = true): void {
+		requestSeq++;
+		if (inFlightController) {
+			inFlightController.abort();
+			inFlightController = undefined;
+		}
+		if (isRecapping) {
+			isRecapping = false;
+			if (syncUi) editorController.syncState();
+		}
+	}
+
 	const editorController = createRecapEditorController({
 		getSessionName: () => {
 			try {
 				return pi.getSessionName();
 			} catch {
-				return activeCtx?.sessionManager.getSessionName();
+				try {
+					return activeCtx?.sessionManager.getSessionName();
+				} catch {
+					return undefined;
+				}
 			}
 		},
 		isRecapping: () => isRecapping,
@@ -232,7 +258,12 @@ export default function recapExtension(pi: ExtensionAPI): void {
 				description: parsed.description,
 				updatedAt: new Date().toISOString(),
 			};
-			pi.setSessionName(record.name);
+			settingSessionNameInternally = true;
+			try {
+				pi.setSessionName(record.name);
+			} finally {
+				settingSessionNameInternally = false;
+			}
 			pi.appendEntry(RECAP_CUSTOM_TYPE, record);
 			descriptionCache.invalidate(ctx.sessionManager.getSessionFile());
 			return true;
@@ -251,9 +282,10 @@ export default function recapExtension(pi: ExtensionAPI): void {
 
 	function maybeAutoTriggerRecap(ctx: ExtensionContext): void {
 		if (disposed || isSecondary() || isRecapping || !isContextAlive(ctx)) return;
-		if (hasRecapEntry(ctx.sessionManager.getEntries())) return;
+		const branch = ctx.sessionManager.getBranch();
+		if (hasRecapEntry(branch)) return;
 
-		const latestUserTurn = findLatestUserTurn(ctx.sessionManager.getBranch());
+		const latestUserTurn = findLatestUserTurn(branch);
 		if (!latestUserTurn) return;
 
 		const turnKey = latestUserTurn.id ?? `text:${latestUserTurn.text}`;
@@ -272,16 +304,28 @@ export default function recapExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		disposed = false;
-		activeCtx = ctx;
+		if (pendingInstallImmediate !== undefined) {
+			clearImmediate(pendingInstallImmediate);
+			pendingInstallImmediate = undefined;
+		}
 		lastAutoAttemptedUserKey = undefined;
-		if (!claimOwnershipIfPrimary()) return;
+		secondary = !claimOwnershipIfPrimary();
+		if (secondary) return;
+		activeCtx = ctx;
 		if (ctx.hasUI) {
 			editorController.ensureInstalled(ctx);
 			queueMicrotask(() => {
-				if (!disposed && !isSecondary() && ctx.hasUI) {
+				if (!disposed && !isSecondary() && isContextAlive(ctx) && ctx.hasUI) {
 					editorController.ensureInstalled(ctx);
 				}
 			});
+			pendingInstallImmediate = setImmediate(() => {
+				pendingInstallImmediate = undefined;
+				if (!disposed && !isSecondary() && isContextAlive(ctx) && ctx.hasUI) {
+					editorController.ensureInstalled(ctx);
+				}
+			});
+			pendingInstallImmediate.unref?.();
 		}
 	});
 
@@ -317,25 +361,48 @@ export default function recapExtension(pi: ExtensionAPI): void {
 	pi.on("session_info_changed", (_event, ctx) => {
 		if (disposed || isSecondary()) return;
 		activeCtx = ctx;
+		if (!settingSessionNameInternally && isRecapping) {
+			cancelInFlightRecap();
+			return;
+		}
 		editorController.requestRender();
+	});
+
+	pi.on("session_before_tree", (_event, ctx) => {
+		if (disposed || isSecondary()) return;
+		activeCtx = ctx;
+		cancelInFlightRecap();
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
 		if (disposed || isSecondary()) return;
 		activeCtx = ctx;
+		cancelInFlightRecap();
 		editorController.requestRender();
+	});
+
+	pi.on("agent_settled", (event, ctx) => {
+		if (disposed || isSecondary()) return;
+		activeCtx = ctx;
+		if (event.aborted && isRecapping) {
+			cancelInFlightRecap();
+			if (isContextAlive(ctx) && !hasRecapEntry(ctx.sessionManager.getBranch())) {
+				lastAutoAttemptedUserKey = undefined;
+			}
+		}
 	});
 
 	pi.on("session_shutdown", () => {
 		disposed = true;
-		requestSeq++;
 		if (pendingAutoImmediate !== undefined) {
 			clearImmediate(pendingAutoImmediate);
 			pendingAutoImmediate = undefined;
 		}
-		inFlightController?.abort();
-		inFlightController = undefined;
-		isRecapping = false;
+		if (pendingInstallImmediate !== undefined) {
+			clearImmediate(pendingInstallImmediate);
+			pendingInstallImmediate = undefined;
+		}
+		cancelInFlightRecap(false);
 		editorController.dispose();
 		activeCtx = undefined;
 		if (ownerRegistry.current?.id === instanceId) {

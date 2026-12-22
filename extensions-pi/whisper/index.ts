@@ -45,9 +45,32 @@ const INTERNAL_SYNC_ARG = "__sync";
 
 export default function whisperExtension(pi: ExtensionAPI): void {
 	let active = false;
+	let disposed = false;
 	let activeRunOptions: BuildSystemPromptOptions | undefined;
 	let autocompleteInstalled = false;
 	let syncingBaseOptions = false;
+	let discoverSyncImmediate: ReturnType<typeof setImmediate> | undefined;
+
+	function clearDiscoverSyncImmediate(): void {
+		if (discoverSyncImmediate !== undefined) {
+			clearImmediate(discoverSyncImmediate);
+			discoverSyncImmediate = undefined;
+		}
+	}
+
+	function ensureBranchAnchored(ctx: ExtensionContext): void {
+		if (!active || disposed) return;
+		try {
+			if (typeof ctx.sessionManager.getBranch === "function" && !hasWhisperEntry(ctx.sessionManager.getBranch())) {
+				pi.appendEntry<WhisperRecord>(WHISPER_CUSTOM_TYPE, {
+					enabled: true,
+					activatedAt: new Date().toISOString(),
+				});
+			}
+		} catch {
+			// Ignore read-only or stale session managers during teardown.
+		}
+	}
 
 	function enforceNoTools(): boolean {
 		if (pi.getActiveTools().length > 0) {
@@ -72,7 +95,7 @@ export default function whisperExtension(pi: ExtensionAPI): void {
 	}
 
 	function syncBasePromptOptions(): void {
-		if (!active || syncingBaseOptions) return;
+		if (!active || disposed || syncingBaseOptions) return;
 		const cmdName = resolveWhisperCommandName();
 		if (!cmdName) return;
 		syncingBaseOptions = true;
@@ -80,7 +103,6 @@ export default function whisperExtension(pi: ExtensionAPI): void {
 			pi.sendUserMessage(`/${cmdName} ${INTERNAL_SYNC_ARG}`, { expandPromptTemplates: true });
 		} catch {
 			// Stale or unbound runtime during teardown.
-		} finally {
 			syncingBaseOptions = false;
 		}
 	}
@@ -100,8 +122,12 @@ export default function whisperExtension(pi: ExtensionAPI): void {
 			...(current.triggerCharacters ? { triggerCharacters: current.triggerCharacters } : {}),
 			async getSuggestions(lines, cursorLine, cursorCol, options) {
 				const suggestions = await current.getSuggestions(lines, cursorLine, cursorCol, options);
-				if (!active) return suggestions;
-				return filterWhisperAutocomplete(suggestions, pi.getCommands());
+				if (!active || disposed) return suggestions;
+				try {
+					return filterWhisperAutocomplete(suggestions, pi.getCommands());
+				} catch {
+					return suggestions;
+				}
 			},
 			applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
 				return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
@@ -119,6 +145,7 @@ export default function whisperExtension(pi: ExtensionAPI): void {
 	function syncFromSession(ctx: ExtensionContext): boolean {
 		active = hasWhisperEntry(ctx.sessionManager.getEntries());
 		if (active) {
+			ensureBranchAnchored(ctx);
 			enforceNoTools();
 			syncBasePromptOptions();
 		}
@@ -128,15 +155,29 @@ export default function whisperExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", (_event, ctx) => {
+		disposed = false;
+		syncingBaseOptions = false;
+		clearDiscoverSyncImmediate();
 		activeRunOptions = undefined;
 		autocompleteInstalled = false;
 		syncFromSession(ctx);
 	});
 
 	pi.on("resources_discover", (_event, ctx) => {
+		if (disposed) return;
 		if (active) {
 			enforceNoTools();
 			syncBasePromptOptions();
+			// Re-sync after `extendResourcesFromExtensions` finishes rebuilding `_baseSystemPromptOptions`.
+			clearDiscoverSyncImmediate();
+			discoverSyncImmediate = setImmediate(() => {
+				discoverSyncImmediate = undefined;
+				if (!disposed && active) {
+					enforceNoTools();
+					syncBasePromptOptions();
+				}
+			});
+			discoverSyncImmediate.unref?.();
 		}
 		syncStatus(ctx);
 	});
@@ -146,6 +187,10 @@ export default function whisperExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", () => {
+		disposed = true;
+		active = false;
+		syncingBaseOptions = false;
+		clearDiscoverSyncImmediate();
 		activeRunOptions = undefined;
 		autocompleteInstalled = false;
 	});
@@ -155,6 +200,7 @@ export default function whisperExtension(pi: ExtensionAPI): void {
 			event.source === "extension" &&
 			/^\/whisper(?::\d+)?\s+__sync$/.test(event.text.trim())
 		) {
+			syncingBaseOptions = false;
 			return { action: "handled" };
 		}
 		if (!active && !hasWhisperEntry(ctx.sessionManager.getEntries())) {
@@ -178,6 +224,7 @@ export default function whisperExtension(pi: ExtensionAPI): void {
 		}
 		if (!active) return undefined;
 
+		ensureBranchAnchored(ctx);
 		activeRunOptions = event.systemPromptOptions;
 		clearSystemPromptOptions(event.systemPromptOptions);
 		enforceNoTools();
@@ -250,7 +297,8 @@ export default function whisperExtension(pi: ExtensionAPI): void {
 			}
 
 			if (args.trim() === INTERNAL_SYNC_ARG) {
-				if (active) {
+				syncingBaseOptions = false;
+				if (active && !disposed) {
 					enforceNoTools();
 					clearSystemPromptOptions(ctx.getSystemPromptOptions());
 					syncStatus(ctx);

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 export interface CostRecord {
@@ -36,9 +36,24 @@ export function sessionPath(path: string): string {
 
 function checkDirectory(path: string, privateAccess: boolean) {
 	const stat = lstatSync(path);
-	if (!stat.isDirectory() || stat.isSymbolicLink() || (process.getuid &&
-		(stat.uid !== process.getuid() || (stat.mode & (privateAccess ? 0o077 : 0o022)) !== 0))) {
+	if (!stat.isDirectory() || stat.isSymbolicLink()) {
 		throw new Error(`Unsafe accounting directory: ${path}`);
+	}
+	if (process.getuid) {
+		const uid = process.getuid();
+		if (privateAccess) {
+			if (stat.uid !== uid || (stat.mode & 0o077) !== 0) {
+				throw new Error(`Unsafe accounting directory: ${path}`);
+			}
+		} else {
+			// Shared ancestor directories may be User-Private-Group (`0775`) or sticky system dirs (`/tmp`, `01777`).
+			const sticky = (stat.mode & 0o1000) !== 0;
+			const unsafeOwner = stat.uid !== uid && !sticky;
+			const unsafeWorldWrite = (stat.mode & 0o002) !== 0 && !sticky;
+			if (unsafeOwner || unsafeWorldWrite) {
+				throw new Error(`Unsafe accounting directory: ${path}`);
+			}
+		}
 	}
 	return stat;
 }
@@ -110,6 +125,22 @@ export function publish(record: CostRecord): void {
 	}
 }
 
+const activeLedgerDirs: Set<string> = ((
+	globalThis as { __piSubagentCostActiveLedgerDirs?: Set<string> }
+).__piSubagentCostActiveLedgerDirs ??= (() => {
+	const dirs = new Set<string>();
+	process.once("exit", () => {
+		for (const dir of dirs) {
+			try {
+				rmdirSync(dir);
+			} catch {
+				// Non-empty ledgers (`ENOTEMPTY`) or already-removed dirs are preserved intact.
+			}
+		}
+	});
+	return dirs;
+})());
+
 /** Watches only this parent's tiny snapshots, never the session directory/transcripts. */
 export class CostLedger {
 	private watcher?: FSWatcher;
@@ -130,6 +161,7 @@ export class CostLedger {
 		this.changed = changed;
 		this.failed = failed;
 		this.directory = prepareDirectory(parent);
+		activeLedgerDirs.add(this.directory);
 		this.reconcile();
 	}
 
@@ -238,9 +270,17 @@ export class CostLedger {
 	close(): void {
 		if (this.closed) return;
 		this.closed = true;
+		activeLedgerDirs.delete(this.directory);
 		this.stopWatching();
 		clearTimeout(this.timer);
 		this.timer = undefined;
 		this.pending.clear();
+		if (this.records.size === 0) {
+			try {
+				rmdirSync(this.directory);
+			} catch {
+				// Non-empty (`ENOTEMPTY`) or already removed; preserve any recorded publications.
+			}
+		}
 	}
 }

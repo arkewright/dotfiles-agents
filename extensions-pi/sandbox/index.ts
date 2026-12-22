@@ -131,6 +131,7 @@ export default function sandboxExtension(pi: ExtensionAPI, agentDir = getAgentDi
 	let sessionId: string | undefined;
 	let closed = false;
 	let reviewAbort = new AbortController();
+	let uiAbort = new AbortController();
 	const marks = new Map<string, ReviewMark>();
 	const ceilings = new PermissionCeilings(() => {
 		ceilingEpoch++;
@@ -149,6 +150,8 @@ export default function sandboxExtension(pi: ExtensionAPI, agentDir = getAgentDi
 
 	function restore(ctx: ExtensionContext, applyStartupFlag = false): void {
 		invalidateReviews(true);
+		uiAbort.abort();
+		uiAbort = new AbortController();
 		reviewer.dispose?.();
 		cwd = ctx.cwd;
 		sessionId = ctx.sessionManager.getSessionId();
@@ -191,7 +194,18 @@ export default function sandboxExtension(pi: ExtensionAPI, agentDir = getAgentDi
 			reviewer = createReviewer(selected, ctx.mode, {
 				model: automatic ? resolveReviewerModel(pi.getFlag(REVIEWER_MODEL_FLAG), configPath) : undefined,
 				thinking: automatic ? resolveReviewerThinking(pi.getFlag(REVIEWER_THINKING_FLAG)) : undefined,
-				record: (record) => { if (epoch === sessionEpoch) pi.appendEntry(AUTO_REVIEW_ENTRY, record); },
+				record: (record) => {
+					if (closed || epoch !== sessionEpoch) return;
+					let runtimeActive = false;
+					try {
+						void ctx.mode;
+						runtimeActive = true;
+					} catch {
+						runtimeActive = false;
+					}
+					if (!runtimeActive) return;
+					pi.appendEntry(AUTO_REVIEW_ENTRY, record);
+				},
 			});
 		} catch (error) {
 			reviewer = createReviewer("deny", ctx.mode);
@@ -312,6 +326,8 @@ export default function sandboxExtension(pi: ExtensionAPI, agentDir = getAgentDi
 	});
 	pi.on("session_shutdown", () => {
 		closed = true;
+		statusUI = undefined;
+		uiAbort.abort();
 		invalidateReviews(true);
 		reviewer.dispose?.();
 	});
@@ -321,6 +337,7 @@ export default function sandboxExtension(pi: ExtensionAPI, agentDir = getAgentDi
 
 	pi.on("tool_call", async (event, ctx) => {
 		if (!requested()) return undefined;
+		const callSignal = ctx.signal;
 		const call = {
 			toolName: event.toolName,
 			input: event.input as Record<string, unknown>,
@@ -335,7 +352,7 @@ export default function sandboxExtension(pi: ExtensionAPI, agentDir = getAgentDi
 		const epoch = sessionEpoch;
 		const limits = ceilingEpoch;
 		const turn = queue.then(async () => {
-			if (ctx.signal?.aborted || epoch !== sessionEpoch || limits !== ceilingEpoch) return { block: true, reason: "Review cancelled: the session or restrictions changed, or the turn was aborted." };
+			if (closed || epoch !== sessionEpoch || limits !== ceilingEpoch || callSignal?.aborted) return { block: true, reason: "Review cancelled: the session or restrictions changed, or the turn was aborted." };
 			const hardDenial = ceilings.denial(call);
 			if (hardDenial) return { block: true, reason: hardDenial };
 			const assessment = assessCall(effective(), call);
@@ -344,7 +361,7 @@ export default function sandboxExtension(pi: ExtensionAPI, agentDir = getAgentDi
 			const instructions = ctx.getSystemPrompt();
 			const fingerprint = JSON.stringify(call.input);
 			const assessmentFingerprint = JSON.stringify(assessment);
-			const signal = AbortSignal.any([reviewAbort.signal, ...(ctx.signal ? [ctx.signal] : [])]);
+			const signal = AbortSignal.any([reviewAbort.signal, ...(callSignal ? [callSignal] : [])]);
 			const reviewContext: ExtensionContext = Object.create(ctx);
 			Object.defineProperty(reviewContext, "signal", { value: signal });
 			const request: ReviewRequest = {
@@ -413,20 +430,22 @@ export default function sandboxExtension(pi: ExtensionAPI, agentDir = getAgentDi
 
 	async function editPermissions(ctx: ExtensionCommandContext): Promise<void> {
 		let selected = 0;
+		const signal = uiAbort.signal;
 		for (;;) {
+			if (closed || signal.aborted) return;
 			const p = allowance.policy;
 			const onOff = (value: boolean) => (value ? "on" : "off");
 			const list = (paths: string[]) => (paths.length > 0 ? paths.join(", ") : "none");
 			const tools = allowance.tools === "all" ? "all" : list(allowance.tools);
 			const rows: Array<[string, () => Promise<void>]> = [
-				[`Writable locations: ${list(p.writable)}`, () => editPaths(ctx, "writable", "Writable location")],
-				[`Network: ${p.network}`, () => pickMode(ctx, "Network", NETWORK_MODES, (network) => ({ network }))],
-				[`Sockets: ${list(p.sockets)}`, () => editPaths(ctx, "sockets", "Socket or socket directory")],
+				[`Writable locations: ${list(p.writable)}`, () => editPaths(ctx, "writable", "Writable location", signal)],
+				[`Network: ${p.network}`, () => pickMode(ctx, "Network", NETWORK_MODES, (network) => ({ network }), signal)],
+				[`Sockets: ${list(p.sockets)}`, () => editPaths(ctx, "sockets", "Socket or socket directory", signal)],
 				[`Session and system bus: ${onOff(p.bus)}`, async () => setPolicy({ bus: !p.bus })],
 				[`Display: ${onOff(p.display)}`, async () => setPolicy({ display: !p.display })],
-				[`Processes: ${p.process}`, () => pickMode(ctx, "Processes", PROCESS_MODES, (process) => ({ process }))],
-				[`Devices: ${p.device}`, () => pickMode(ctx, "Devices", DEVICE_MODES, (device) => ({ device }))],
-				[`Other tools: ${tools}`, () => editTools(ctx)],
+				[`Processes: ${p.process}`, () => pickMode(ctx, "Processes", PROCESS_MODES, (process) => ({ process }), signal)],
+				[`Devices: ${p.device}`, () => pickMode(ctx, "Devices", DEVICE_MODES, (device) => ({ device }), signal)],
+				[`Other tools: ${tools}`, () => editTools(ctx, signal)],
 				[`Skip sandbox (review off): ${onOff(p.skip)}`, async () => setPolicy({ skip: !p.skip })],
 			];
 			const choice = await selectPermissionRow(
@@ -434,8 +453,9 @@ export default function sandboxExtension(pi: ExtensionAPI, agentDir = getAgentDi
 				`Permissions: what runs without review (reviewer: ${reviewer.name})${ceilingNote()}`,
 				rows.map(([label]) => label),
 				selected,
+				signal,
 			);
-			if (choice === undefined) return;
+			if (choice === undefined || closed || signal.aborted) return;
 			if (typeof choice === "string") {
 				setAllowance(presetAllowance(choice, ctx.cwd, home));
 				continue;
@@ -456,22 +476,28 @@ export default function sandboxExtension(pi: ExtensionAPI, agentDir = getAgentDi
 		title: string,
 		modes: readonly T[],
 		change: (mode: T) => Partial<Allowance["policy"]>,
+		signal: AbortSignal,
 	): Promise<void> {
-		const choice = await ctx.ui.select(title, [...modes]);
-		if (choice) setPolicy(change(choice as T));
+		const choice = await ctx.ui.select(title, [...modes], { signal });
+		if (choice && !closed && !signal.aborted) setPolicy(change(choice as T));
 	}
 
-	async function editPaths(ctx: ExtensionCommandContext, field: "writable" | "sockets", what: string): Promise<void> {
+	async function editPaths(
+		ctx: ExtensionCommandContext,
+		field: "writable" | "sockets",
+		what: string,
+		signal: AbortSignal,
+	): Promise<void> {
 		const paths = allowance.policy[field];
 		const add = `Add ${what.toLowerCase()}…`;
-		const choice = await ctx.ui.select(`${what}s (select one to remove it)`, [add, ...paths]);
-		if (!choice) return;
+		const choice = await ctx.ui.select(`${what}s (select one to remove it)`, [add, ...paths], { signal });
+		if (!choice || closed || signal.aborted) return;
 		if (choice !== add) {
 			setPolicy({ [field]: paths.filter((path) => path !== choice) });
 			return;
 		}
-		const input = (await ctx.ui.input(what, "path; ~ and relative paths resolve against the cwd"))?.trim();
-		if (!input) return;
+		const input = (await ctx.ui.input(what, "path; ~ and relative paths resolve against the cwd", { signal }))?.trim();
+		if (!input || closed || signal.aborted) return;
 		const path = canonicalPath(expandPath(input, ctx.cwd, home));
 		if (path === "/") {
 			ctx.ui.notify('"/" cannot be pre-approved; use "Skip sandbox" instead', "error");
@@ -480,12 +506,12 @@ export default function sandboxExtension(pi: ExtensionAPI, agentDir = getAgentDi
 		setPolicy({ [field]: [...new Set([...paths, path])] });
 	}
 
-	async function editTools(ctx: ExtensionCommandContext): Promise<void> {
+	async function editTools(ctx: ExtensionCommandContext, signal: AbortSignal): Promise<void> {
 		const all = "Allow all other tools";
 		const none = "Review all other tools";
 		const current = allowance.tools === "all" ? [] : allowance.tools;
-		const choice = await ctx.ui.select("Other tools (select one to remove it)", [all, none, ...current]);
-		if (!choice) return;
+		const choice = await ctx.ui.select("Other tools (select one to remove it)", [all, none, ...current], { signal });
+		if (!choice || closed || signal.aborted) return;
 		const tools = choice === all ? "all" : choice === none ? [] : current.filter((tool) => tool !== choice);
 		setAllowance({ ...allowance, tools });
 	}
@@ -499,15 +525,28 @@ async function selectPermissionRow(
 	title: string,
 	labels: string[],
 	selected: number,
+	signal?: AbortSignal,
 ): Promise<PermissionChoice | undefined> {
+	if (signal?.aborted) return undefined;
 	if (ctx.mode !== "tui") {
 		const options = [...labels, ...PERMISSION_PRESETS.map((preset) => `Reset to ${preset}`)];
-		const choice = await ctx.ui.select(title, options);
-		if (choice === undefined) return undefined;
+		const choice = await ctx.ui.select(title, options, { signal });
+		if (choice === undefined || signal?.aborted) return undefined;
 		const index = options.indexOf(choice);
 		return index < labels.length ? index : PERMISSION_PRESETS[index - labels.length];
 	}
 	return ctx.ui.custom<PermissionChoice | undefined>((tui, theme, kb, done) => {
+		let finished = false;
+		const finish = (choice: PermissionChoice | undefined) => {
+			if (finished) return;
+			finished = true;
+			signal?.removeEventListener("abort", onAbort);
+			done(choice);
+		};
+		const onAbort = () => finish(undefined);
+		signal?.addEventListener("abort", onAbort, { once: true });
+		if (signal?.aborted) onAbort();
+
 		const container = new Container();
 		const border = () => new DynamicBorder((text) => theme.fg("border", text));
 		container.addChild(border());
@@ -522,8 +561,8 @@ async function selectPermissionRow(
 			noMatch: (text) => theme.fg("warning", text),
 		});
 		list.setSelectedIndex(selected);
-		list.onSelect = (item) => done(Number(item.value));
-		list.onCancel = () => done(undefined);
+		list.onSelect = (item) => finish(Number(item.value));
+		list.onCancel = () => finish(undefined);
 		container.addChild(list);
 		container.addChild(new Spacer(1));
 		const hints = `↑↓ navigate  ${kb.getKeys("tui.select.confirm").join("/")} select  ${kb.getKeys("tui.select.cancel").join("/")} cancel  d reset to default  r reset to read-only`;
@@ -535,11 +574,14 @@ async function selectPermissionRow(
 			invalidate: () => container.invalidate(),
 			handleInput(data) {
 				if (data === "d" || data === "r") {
-					done(data === "d" ? "default" : "read-only");
+					finish(data === "d" ? "default" : "read-only");
 					return;
 				}
 				list.handleInput(data === "j" ? "\x1b[B" : data === "k" ? "\x1b[A" : data === "\n" ? "\r" : data);
 				tui.requestRender();
+			},
+			dispose() {
+				finish(undefined);
 			},
 		};
 	});

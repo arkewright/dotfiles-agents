@@ -8,10 +8,35 @@ import { installPresentation, SUMMARY } from "./presentation.ts";
 /** Pi versions whose SessionManager routes every append through a synchronous `_appendEntry`. */
 const LEGACY_ADAPTER_VERSIONS = ["1.0.4", "1.1.0", "1.2.0"];
 
-/** Stable synthetic child paths for `--no-session` child SessionManagers across `/reload`. */
-const ephemeralChildFiles: WeakMap<object, string> = ((
-	globalThis as { __piSubagentCostEphemeral?: WeakMap<object, string> }
-).__piSubagentCostEphemeral ??= new WeakMap());
+interface EphemeralChildIdentity {
+	sessionId: string;
+	childFile: string;
+}
+
+interface SubagentCostOwner {
+	id: symbol;
+	sessionManager: unknown;
+	isAlive: () => boolean;
+}
+
+/** Stable synthetic child paths for `--no-session` child SessionManagers across `/reload` (re-minted on `/fork`). */
+const ephemeralChildFiles: WeakMap<object, EphemeralChildIdentity> = ((
+	globalThis as { __piSubagentCostEphemeralV2?: WeakMap<object, EphemeralChildIdentity> }
+).__piSubagentCostEphemeralV2 ??= new WeakMap());
+
+function getCostOwners(): Map<string, SubagentCostOwner> {
+	return ((globalThis as { __piSubagentCostOwners?: Map<string, SubagentCostOwner> }).__piSubagentCostOwners ??=
+		new Map());
+}
+
+function isContextAlive(ctx: ExtensionContext): boolean {
+	try {
+		void ctx.mode;
+		return true;
+	} catch {
+		return false;
+	}
+}
 
 export function isSupportedPiVersion(version: string): boolean {
 	if (LEGACY_ADAPTER_VERSIONS.includes(version)) return true;
@@ -24,14 +49,45 @@ export function isSupportedPiVersion(version: string): boolean {
 
 export default function subagentCost(pi: ExtensionAPI): void {
 	installPresentation();
+	const instanceId = Symbol("subagent-cost-instance");
+	const owners = getCostOwners();
 	let release: (() => void) | undefined;
 	let reconcile: (() => void) | undefined;
 	let flush: (() => void) | undefined;
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", (event, ctx) => {
 		release?.();
+		const manager = ctx.sessionManager;
+		const sessionId = manager.getSessionId();
+		const file = manager.getSessionFile();
+		const existingOwner = owners.get(sessionId);
+		if (
+			!file &&
+			ctx.mode === "print" &&
+			existingOwner &&
+			existingOwner.id !== instanceId &&
+			existingOwner.sessionManager !== manager
+		) {
+			if (existingOwner.isAlive()) {
+				// Secondary in-process side session (such as /btw) sharing mainSessionId; stay inert.
+				return;
+			}
+			owners.delete(sessionId);
+		}
+
+		let active = true;
+		owners.set(sessionId, {
+			id: instanceId,
+			sessionManager: manager,
+			isAlive: () => active && isContextAlive(ctx),
+		});
+
 		let warned = false;
 		const failed = (error: unknown) => {
+			if (!isContextAlive(ctx)) {
+				release?.();
+				return;
+			}
 			if (warned) return;
 			warned = true;
 			const message = `subagent-cost: ${error instanceof Error ? error.message : String(error)}. Totals may be stale; check storage and /reload.`;
@@ -43,12 +99,13 @@ export default function subagentCost(pi: ExtensionAPI): void {
 			} catch { /* A broken UI/stderr must not turn accounting into an agent failure. */ }
 		};
 		const safely = (action: () => void) => { try { action(); } catch (error) { failed(error); } };
-		const manager = ctx.sessionManager;
 		let ledger: CostLedger | undefined;
 		let publisher: CostPublisher | undefined;
 		let unobserve: (() => void) | undefined;
 		let summary: ((refresh?: boolean) => { costUSD: number; count: number }) | undefined;
 		release = () => {
+			active = false;
+			if (owners.get(sessionId)?.id === instanceId) owners.delete(sessionId);
 			safely(() => publisher?.flush());
 			unobserve?.();
 			ledger?.close();
@@ -57,12 +114,16 @@ export default function subagentCost(pi: ExtensionAPI): void {
 			flush = undefined;
 			release = undefined;
 		};
-		const file = manager.getSessionFile();
+		const allowInheritedParent = event?.reason !== "new" && event?.reason !== "resume";
 		try {
 			let childFile: string | undefined;
 			if (file) {
 				childFile = sessionPath(file);
 				ledger = new CostLedger(childFile, () => {
+					if (!isContextAlive(ctx)) {
+						release?.();
+						return;
+					}
 					// setStatus requests a render even for an absent status. No extra footer label.
 					if (ctx.mode === "tui") ctx.ui.setStatus("subagent-cost", warned ? "subagent cost unavailable/stale" : undefined);
 				}, failed);
@@ -75,16 +136,18 @@ export default function subagentCost(pi: ExtensionAPI): void {
 			} else {
 				// Standalone `--no-session` parents create no ledger, while `--no-session` child
 				// subagents launched with PI_SUBAGENT_PARENT_SESSION_FILE still publish to their parent.
-				childFile = ephemeralChildFiles.get(manager);
-				if (!childFile) {
-					const inheritedParent = process.env.PI_SUBAGENT_PARENT_SESSION_FILE?.trim();
+				const cached = ephemeralChildFiles.get(manager);
+				if (cached && cached.sessionId === sessionId) {
+					childFile = cached.childFile;
+				} else {
+					const inheritedParent = allowInheritedParent ? process.env.PI_SUBAGENT_PARENT_SESSION_FILE?.trim() : undefined;
 					if (!inheritedParent) return;
 					const parent = sessionPath(inheritedParent);
-					childFile = join(ledgerDirectory(parent), "ephemeral", `${manager.getSessionId()}-${randomUUID()}.jsonl`);
-					ephemeralChildFiles.set(manager, childFile);
+					childFile = join(ledgerDirectory(parent), "ephemeral", `${sessionId}-${randomUUID()}.jsonl`);
+					ephemeralChildFiles.set(manager, { sessionId, childFile });
 				}
 			}
-			publisher = startPublisher(pi, ctx, childFile);
+			publisher = startPublisher(pi, ctx, childFile, allowInheritedParent);
 			if (publisher) {
 				unobserve = observeAppends(manager, (entry) => {
 					publisher!.add(entry);
@@ -100,10 +163,15 @@ export default function subagentCost(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", () => { release?.(); });
 }
 
-function startPublisher(pi: ExtensionAPI, ctx: ExtensionContext, childFile: string): CostPublisher | undefined {
+function startPublisher(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	childFile: string,
+	allowInheritedParent: boolean,
+): CostPublisher | undefined {
 	const entries = ctx.sessionManager.getEntries();
 	const existing = registrationIn(entries, childFile);
-	const inheritedParent = process.env.PI_SUBAGENT_PARENT_SESSION_FILE;
+	const inheritedParent = allowInheritedParent ? process.env.PI_SUBAGENT_PARENT_SESSION_FILE : undefined;
 	if (!existing && !inheritedParent) return;
 	const parent = sessionPath(existing?.registration.parentSessionFile ?? inheritedParent!);
 	if (parent === childFile) return;

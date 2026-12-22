@@ -13,10 +13,12 @@
  */
 
 import { CustomEditor, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Key, matchesKey } from "@earendil-works/pi-tui";
+import { type EditorComponent, Key, matchesKey } from "@earendil-works/pi-tui";
 import { PromptStash, type StashOutcome } from "./stash.ts";
 
 type EditorArgs = ConstructorParameters<typeof CustomEditor>;
+
+const STASH_DECORATED = Symbol.for("pi.prompt-stash.decoratedEditor");
 
 const MESSAGES: Record<StashOutcome, string> = {
 	stashed: "Prompt stashed — Ctrl+S again to restore it",
@@ -25,36 +27,62 @@ const MESSAGES: Record<StashOutcome, string> = {
 	empty: "No prompt to stash, and nothing in the stash",
 };
 
-class StashEditor extends CustomEditor {
-	private readonly onStash: () => void;
+function isBusyInModalInputState(editor: unknown): boolean {
+	const internal = editor as { isInPaste?: boolean; jumpMode?: unknown } | undefined;
+	return Boolean(internal?.isInPaste || (internal?.jumpMode !== undefined && internal.jumpMode !== null));
+}
 
-	constructor(tui: EditorArgs[0], theme: EditorArgs[1], keybindings: EditorArgs[2], onStash: () => void) {
-		super(tui, theme, keybindings, { embedWorkingStatus: true });
-		this.onStash = onStash;
+function decorateEditorWithStash<TEditor extends EditorComponent>(editor: TEditor, onStash: () => void): TEditor {
+	if ((editor as { [STASH_DECORATED]?: boolean })[STASH_DECORATED]) {
+		return editor;
 	}
-
-	override handleInput(data: string): void {
-		if (matchesKey(data, Key.ctrl("s"))) {
-			this.onStash();
+	Object.defineProperty(editor, STASH_DECORATED, {
+		value: true,
+		configurable: true,
+	});
+	const origHandleInput = editor.handleInput.bind(editor);
+	editor.handleInput = (data: string): void => {
+		if (matchesKey(data, Key.ctrl("s")) && !isBusyInModalInputState(editor)) {
+			onStash();
 			return;
 		}
-		super.handleInput(data);
+		origHandleInput(data);
+	};
+	return editor;
+}
+
+class StashEditor extends CustomEditor {
+	constructor(tui: EditorArgs[0], theme: EditorArgs[1], keybindings: EditorArgs[2], onStash: () => void) {
+		super(tui, theme, keybindings, { embedWorkingStatus: true });
+		decorateEditorWithStash(this, onStash);
 	}
 }
 
 export default function promptStashExtension(pi: ExtensionAPI): void {
 	const stash = new PromptStash();
+	let disposed = false;
 
 	pi.on("session_start", (_event, ctx) => {
+		disposed = false;
 		const ui = ctx.ui;
-		ui.setEditorComponent((tui, theme, keybindings) =>
-			new StashEditor(tui, theme, keybindings, () => {
-				// ui.getEditorText()/setEditorText() expand collapsed pastes, so a
-				// stashed draft survives instead of degenerating into paste markers.
-				const { editor, outcome } = stash.toggle(ui.getEditorText());
-				if (outcome !== "empty") ui.setEditorText(editor);
-				ui.notify(MESSAGES[outcome], "info");
-			}),
-		);
+		const previousFactory = typeof ui.getEditorComponent === "function" ? ui.getEditorComponent() : undefined;
+		const onStash = () => {
+			if (disposed) return;
+			// ui.getEditorText()/setEditorText() expand collapsed pastes, so a
+			// stashed draft survives instead of degenerating into paste markers.
+			const { editor, outcome } = stash.toggle(ui.getEditorText());
+			if (outcome !== "empty") ui.setEditorText(editor);
+			ui.notify(MESSAGES[outcome], "info");
+		};
+		ui.setEditorComponent((tui, theme, keybindings) => {
+			if (previousFactory) {
+				return decorateEditorWithStash(previousFactory(tui, theme, keybindings), onStash);
+			}
+			return new StashEditor(tui, theme, keybindings, onStash);
+		});
+	});
+
+	pi.on("session_shutdown", () => {
+		disposed = true;
 	});
 }

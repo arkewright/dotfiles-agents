@@ -351,3 +351,29 @@ test("review tools handle private fixtures and ignore rg config or argv-like glo
 	await assert.rejects(readReviewFile(join(cwd, "binary")), /Binary\/image/);
 	await assert.rejects(readReviewFile("/dev/zero"), /exclude device/);
 });
+
+test("cooperative abort settles cleanly before immediate next review and never calls stale ctx post-tool", async (t) => {
+	const { ctx, calls } = fixture(t, [
+		async ({ finish, options }) => {
+			await new Promise((resolve) => options.signal.addEventListener("abort", resolve, { once: true }));
+			finish(reply("aborted", { stopReason: "aborted" }));
+		},
+		approve,
+	]);
+	const reviewer = new AutoReviewer({ model: reviewerModel });
+	t.after(() => reviewer.dispose());
+
+	const firstAbort = new AbortController();
+	const firstCtx = Object.create(ctx, { signal: { value: firstAbort.signal } });
+	const p1 = reviewer.review(request, firstCtx);
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	firstAbort.abort();
+	const v1 = await p1;
+	assert.equal(v1.kind, "deny");
+	assert.equal(v1.cancelled, true);
+
+	// Immediate back-to-back review must drain cooperative teardown instead of failing with "still stopping".
+	const v2 = await reviewer.review(request, ctx);
+	assert.equal(v2.kind, "approve");
+	assert.equal(calls.length, 2);
+});

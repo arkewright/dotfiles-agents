@@ -1,4 +1,35 @@
-import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+
+function isContextAlive(ctx: ExtensionCommandContext): boolean {
+	try {
+		void ctx.hasUI;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+const CONTEXT_BEARING_ENTRY_TYPES = new Set([
+	"message",
+	"compaction",
+	"branch_summary",
+	"custom_message",
+	"context_edit",
+]);
+
+function matchesExpectedLeaf(ctx: ExtensionCommandContext, expectedParentId: string | null): boolean {
+	const currentLeaf = ctx.sessionManager.getLeafId();
+	if (currentLeaf === expectedParentId) return true;
+	// Extension `session_tree` listeners may append non-context metadata (`custom`, `session_info`, `label`)
+	// on top of `expectedParentId`; verify no context-bearing entries were added after `expectedParentId`.
+	const branch = ctx.sessionManager.getBranch();
+	if (expectedParentId === null) {
+		return branch.every((entry) => !CONTEXT_BEARING_ENTRY_TYPES.has(entry.type));
+	}
+	const idx = branch.findIndex((entry) => entry.id === expectedParentId);
+	if (idx < 0) return false;
+	return branch.slice(idx + 1).every((entry) => !CONTEXT_BEARING_ENTRY_TYPES.has(entry.type));
+}
 
 /** Extract raw user text, never model-generated summaries or context replacements. */
 export function buildFreshPrompt(entries: readonly SessionEntry[]): {
@@ -65,9 +96,11 @@ export default function (pi: ExtensionAPI): void {
 			// The built-in selector highlights its first option by default.
 			const options = starts.map((start, index) => `${index + 1}. ${start.preview}`);
 			const choice = await ctx.ui.select("Fresh from which user message?", options);
+			if (!isContextAlive(ctx)) return;
 			const start = starts[options.indexOf(choice ?? "")];
 			if (!start) return;
 			const unchanged = (): boolean => {
+				if (!isContextAlive(ctx)) return false;
 				if (ctx.sessionManager.getSessionId() !== sessionId || ctx.sessionManager.getLeafId() !== leafId ||
 					!ctx.isIdle() || ctx.hasPendingMessages()) {
 					ctx.ui.notify("Session changed; run /fresh again.", "warning");
@@ -102,15 +135,17 @@ export default function (pi: ExtensionAPI): void {
 				// On cancellation it stays on the old branch, without changing context.
 				if (start.id === leafId) pi.appendEntry("fresh-navigation", {});
 				const result = await ctx.navigateTree(start.id, { summarize: false });
-				if (result.cancelled) return;
+				if (!isContextAlive(ctx) || result.cancelled) return;
 			} catch (error) {
-				ctx.ui.notify(`Fresh navigation failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+				if (isContextAlive(ctx)) {
+					ctx.ui.notify(`Fresh navigation failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+				}
 				return;
 			}
 			// Navigation awaits extension hooks with the editor active. Accept only
 			// our original draft or Pi's own autofill; preserve anything newly typed.
 			const editor = ctx.ui.getEditorText();
-			if (ctx.sessionManager.getSessionId() !== sessionId || ctx.sessionManager.getLeafId() !== target.parentId ||
+			if (ctx.sessionManager.getSessionId() !== sessionId || !matchesExpectedLeaf(ctx, target.parentId) ||
 				!ctx.isIdle() || ctx.hasPendingMessages() ||
 				(editor !== draft && (draft.trim() || editor !== restoredText))) {
 				ctx.ui.notify("Session or editor changed during navigation; draft kept. Previous branch is in /tree.", "warning");

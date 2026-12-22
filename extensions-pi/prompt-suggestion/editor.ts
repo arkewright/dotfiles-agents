@@ -38,6 +38,7 @@ export interface DecorateEditorOptions extends EditorTuiPrimitives {
 	requestRender?: () => void;
 	getTerminalRows?: () => number | undefined;
 	onSubmit?: (text: string) => void;
+	onTextChange?: (text: string) => void;
 }
 
 export function isWrappedEditorFactory(factory: unknown): boolean {
@@ -117,10 +118,16 @@ export function decorateEditorWithPlaceholder<TEditor extends DecoratableEditor>
 		if (suggestion && base.getText() === "" && !isAutocompleteOpen(base) && options.isRightArrow(data)) {
 			options.clearSuggestion();
 			base.setText(suggestion);
+			options.onTextChange?.(base.getText());
 			options.requestRender?.();
 			return;
 		}
+		const before = base.getText();
 		origHandleInput(data);
+		const after = base.getText();
+		if (after !== before) {
+			options.onTextChange?.(after);
+		}
 	};
 
 	(base as EditorComponent).render = (width: number): readonly string[] => {

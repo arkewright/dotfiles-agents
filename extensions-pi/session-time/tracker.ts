@@ -38,6 +38,7 @@ export const emptyTimes = (): RunTimes => ({ activeMs: 0, apiMs: 0, toolMs: 0, r
 export class RunTracker {
 	readonly now: () => number;
 	#running = false;
+	#pendingMark: number | undefined = undefined;
 	#mark = 0;
 	#times = emptyTimes();
 	#api = false;
@@ -75,11 +76,19 @@ export class RunTracker {
 		this.#mark = now;
 	}
 
+	/** Captures pre-run hook timestamp without starting a run if preflight fails before `agent_start`. */
+	prepareStart(): void {
+		if (!this.#running && this.#pendingMark === undefined) {
+			this.#pendingMark = this.now();
+		}
+	}
+
 	/** Returns false when a run is already active. */
 	start(): boolean {
 		if (this.#running) return false;
 		this.#running = true;
-		this.#mark = this.now();
+		this.#mark = this.#pendingMark ?? this.now();
+		this.#pendingMark = undefined;
 		this.#times = emptyTimes();
 		this.#api = false;
 		this.#turn = false;
@@ -110,6 +119,7 @@ export class RunTracker {
 	requestStart(): void {
 		if (!this.#running || !this.#turn) return;
 		this.#advance();
+		this.#tools.clear();
 		if (!this.#api) this.#times.requests++; // Provider-level retries reuse the open request.
 		this.#api = true;
 	}
@@ -141,6 +151,7 @@ export class RunTracker {
 
 	/** Ends the run and returns its times, or undefined when idle. */
 	settle(): RunTimes | undefined {
+		this.#pendingMark = undefined;
 		if (!this.#running) return undefined;
 		const times = this.snapshot();
 		this.#running = false;

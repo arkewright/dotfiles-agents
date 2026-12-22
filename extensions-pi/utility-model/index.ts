@@ -71,6 +71,37 @@ interface FileStamp {
 	ino: bigint;
 }
 
+interface UtilityModelOwner {
+	id: symbol;
+	isAlive: () => boolean;
+}
+
+interface GlobalUtilityModelState {
+	clearedConfigPaths: Set<string>;
+	owner?: UtilityModelOwner;
+}
+
+function getGlobalUtilityModelState(): GlobalUtilityModelState {
+	const holder = globalThis as { __piUtilityModelState?: GlobalUtilityModelState };
+	if (!holder.__piUtilityModelState) {
+		holder.__piUtilityModelState = {
+			clearedConfigPaths: new Set(),
+			owner: undefined,
+		};
+	}
+	return holder.__piUtilityModelState;
+}
+
+function isContextAlive(ctx: ExtensionContext | undefined): boolean {
+	if (!ctx) return false;
+	try {
+		void ctx.hasUI;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 function fileStamp(path: string): FileStamp {
 	try {
 		const stat = statSync(path, { bigint: true });
@@ -91,26 +122,45 @@ function sameStamp(a: FileStamp | undefined, b: FileStamp): boolean {
 	);
 }
 
-function notify(ctx: ExtensionContext | undefined, message: string, level: "info" | "warning" | "error"): void {
-	try {
-		if (ctx?.hasUI) {
-			ctx.ui.notify(message, level);
+function notify(
+	ctx: ExtensionContext | undefined,
+	message: string,
+	level: "info" | "warning" | "error",
+	suppressConsole = false,
+): void {
+	if (ctx) {
+		try {
+			if (ctx.hasUI) {
+				ctx.ui.notify(message, level);
+				return;
+			}
+		} catch {
+			// Stale context after reload, session replacement, or disposal — never scribble onto TUI stdout/stderr.
 			return;
 		}
-	} catch {
-		// Stale context after reload, session replacement, or disposal.
 	}
-	if (level === "info") {
+	if (suppressConsole) return;
+	let mode: string | undefined;
+	try {
+		mode = ctx?.mode;
+	} catch {
+		return;
+	}
+	if (level === "info" && mode !== "json" && mode !== "rpc") {
 		console.log(message);
 	} else {
 		console.error(message);
 	}
 }
 
-function findAvailableModel(ctx: ExtensionContext, ref: string): Model<Api> | undefined {
+function findModelInList(models: readonly Model<Api>[], ref: string): Model<Api> | undefined {
 	if (!isValidModelRef(ref)) return undefined;
 	const { provider, modelId } = splitModelRef(ref);
-	return ctx.modelRegistry.getAvailable().find((model) => model.provider === provider && model.id === modelId);
+	return models.find((model) => model.provider === provider && model.id === modelId);
+}
+
+function findAvailableModel(ctx: ExtensionContext, ref: string): Model<Api> | undefined {
+	return findModelInList(ctx.modelRegistry.getAvailable(), ref);
 }
 
 export default function utilityModelExtension(pi: ExtensionAPI): void {
@@ -123,16 +173,27 @@ export default function utilityModelExtension(pi: ExtensionAPI): void {
 		type: "string",
 	});
 
+	const globalState = getGlobalUtilityModelState();
+	const instanceId = Symbol("utility-model-instance");
 	const configPath = join(getAgentDir(), UTILITY_MODEL_CONFIG_FILE);
 	let activeCtx: ExtensionContext | undefined;
-	let flagsClearedByCommand = false;
+	let disposed = false;
+	let secondary = false;
 	let cachedStamp: FileStamp | undefined;
 	let cachedResult: LoadConfigResult | undefined;
 	let lastWarning: string | undefined;
 	let lastUnavailableWarning: string | undefined;
 
+	const hasOtherLiveOwner = (): boolean => {
+		const current = globalState.owner;
+		if (!current || current.id === instanceId) return false;
+		if (current.isAlive()) return true;
+		globalState.owner = undefined;
+		return false;
+	};
+
 	function currentFlags(): UtilityModelFlagValues | undefined {
-		if (flagsClearedByCommand) return undefined;
+		if (globalState.clearedConfigPaths.has(configPath)) return undefined;
 		let model: string | boolean | undefined;
 		let thinkingLevel: string | boolean | undefined;
 		try {
@@ -153,7 +214,7 @@ export default function utilityModelExtension(pi: ExtensionAPI): void {
 		}
 		if (warning === lastWarning) return;
 		lastWarning = warning;
-		notify(ctx ?? activeCtx, warning, "warning");
+		notify(ctx ?? activeCtx, warning, "warning", secondary || hasOtherLiveOwner());
 	}
 
 	function loadEffective(ctx?: ExtensionContext): UtilityModelConfig {
@@ -177,7 +238,7 @@ export default function utilityModelExtension(pi: ExtensionAPI): void {
 
 	function saveConfig(config: UtilityModelConfig): void {
 		writeUtilityModelConfig(configPath, config);
-		flagsClearedByCommand = true;
+		globalState.clearedConfigPaths.add(configPath);
 		cachedStamp = fileStamp(configPath);
 		cachedResult = { config };
 		lastWarning = undefined;
@@ -190,7 +251,7 @@ export default function utilityModelExtension(pi: ExtensionAPI): void {
 		onWarning: (message, ctx) => {
 			if (message === lastUnavailableWarning) return;
 			lastUnavailableWarning = message;
-			notify(ctx, message, "warning");
+			notify(ctx, message, "warning", secondary || hasOtherLiveOwner());
 		},
 	});
 
@@ -199,14 +260,26 @@ export default function utilityModelExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
-		activeCtx = ctx;
+		disposed = false;
+		secondary = hasOtherLiveOwner();
+		if (!secondary) {
+			activeCtx = ctx;
+			globalState.owner = {
+				id: instanceId,
+				isAlive: () => !disposed && isContextAlive(activeCtx),
+			};
+		}
 		lastWarning = undefined;
 		lastUnavailableWarning = undefined;
 		loadEffective(ctx);
 	});
 
 	pi.on("session_shutdown", () => {
+		disposed = true;
 		activeCtx = undefined;
+		if (globalState.owner?.id === instanceId) {
+			globalState.owner = undefined;
+		}
 	});
 
 	function formatStatus(ctx: ExtensionContext): string {
@@ -245,7 +318,7 @@ export default function utilityModelExtension(pi: ExtensionAPI): void {
 		const supported = getSupportedThinkingLevels(target) as UtilityThinkingLevel[];
 		let thinkingLevel: UtilityThinkingLevel | undefined;
 		if (thinkingArg === undefined) {
-			if (!ctx.hasUI) {
+			if (!ctx.hasUI || ctx.mode === "rpc") {
 				notify(
 					ctx,
 					`Thinking level is required when setting a utility model. Supported for ${modelRefArg}: ${supported.join(", ")}.`,
@@ -256,7 +329,7 @@ export default function utilityModelExtension(pi: ExtensionAPI): void {
 			const current = loadEffective(ctx);
 			const currentLevel = isConfigured(current) && current.model === modelRefArg ? current.thinkingLevel : undefined;
 			thinkingLevel = await pickThinkingLevel(ctx, target, currentLevel);
-			if (!thinkingLevel) return;
+			if (!thinkingLevel || disposed || !isContextAlive(ctx)) return;
 		} else {
 			if (!isUtilityThinkingLevel(thinkingArg)) {
 				notify(
@@ -292,12 +365,12 @@ export default function utilityModelExtension(pi: ExtensionAPI): void {
 			? (getSupportedThinkingLevels(target) as UtilityThinkingLevel[])
 			: [...UTILITY_THINKING_LEVELS];
 		if (levelArg === undefined) {
-			if (!ctx.hasUI || !target) {
+			if (!ctx.hasUI || ctx.mode === "rpc" || !target) {
 				notify(ctx, `Specify a thinking level: ${supported.join(", ")}.`, "error");
 				return;
 			}
 			const picked = await pickThinkingLevel(ctx, target, current.thinkingLevel);
-			if (!picked) return;
+			if (!picked || disposed || !isContextAlive(ctx)) return;
 			saveConfig({ model: current.model, thinkingLevel: picked });
 			notify(ctx, `Utility model thinking level set to ${picked} (${current.model}).`, "info");
 			return;
@@ -349,14 +422,14 @@ export default function utilityModelExtension(pi: ExtensionAPI): void {
 				const second = endsWithSpace ? "" : (tokens[1] ?? "").toLowerCase();
 				if (first === "thinking") {
 					const current = loadEffective();
-					const target = activeCtx && isConfigured(current) ? findAvailableModel(activeCtx, current.model) : undefined;
+					const target = isConfigured(current) ? findModelInList(models, current.model) : undefined;
 					const levels = target ? (getSupportedThinkingLevels(target) as UtilityThinkingLevel[]) : [...UTILITY_THINKING_LEVELS];
 					return levels
 						.filter((level) => level.startsWith(second))
 						.map((level) => ({ value: `thinking ${level}`, label: level }));
 				}
-				if (isValidModelRef(first) && activeCtx) {
-					const target = findAvailableModel(activeCtx, first);
+				if (isValidModelRef(first)) {
+					const target = findModelInList(models, first);
 					const levels = target ? (getSupportedThinkingLevels(target) as UtilityThinkingLevel[]) : [...UTILITY_THINKING_LEVELS];
 					return levels
 						.filter((level) => level.startsWith(second))
@@ -367,16 +440,16 @@ export default function utilityModelExtension(pi: ExtensionAPI): void {
 			return null;
 		},
 		handler: async (args, ctx) => {
-			activeCtx = ctx;
+			if (!secondary) activeCtx = ctx;
 			const trimmed = args.trim();
 			if (!trimmed) {
-				if (!ctx.hasUI) {
+				if (!ctx.hasUI || ctx.mode === "rpc") {
 					notify(ctx, formatStatus(ctx), "info");
 					return;
 				}
 				const current = loadEffective(ctx);
 				const selection = await pickUtilityModel(ctx, current);
-				if (!selection) return;
+				if (!selection || disposed || !isContextAlive(ctx)) return;
 				if (selection.kind === "clear") {
 					saveConfig({});
 					notify(ctx, "Utility model cleared (falling back to main model).", "info");

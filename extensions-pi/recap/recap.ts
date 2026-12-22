@@ -128,6 +128,10 @@ export function extractPureConversation(entries: readonly SessionEntry[]): Conve
 		if (role !== "user" && role !== "assistant") continue;
 
 		const edit = edits.get(entry.id);
+		if (!edit && role === "assistant") {
+			const stopReason = (entry.message as { stopReason?: unknown }).stopReason;
+			if (stopReason === "error" || stopReason === "aborted") continue;
+		}
 		let rawContent: unknown = entry.message.content;
 		if (edit) {
 			if (edit.replacement === null) continue;

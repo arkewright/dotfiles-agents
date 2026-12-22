@@ -10,7 +10,7 @@
 import { accessSync, constants, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const GUIDELINE =
 	"Use this directory for temporary analytical scripts, probes, and intermediate results instead of ad-hoc /tmp paths. In bash, use \"$PI_SCRATCHPAD_DIR\" as a shortcut to this path. Use the absolute path with read/write/edit, which do not expand environment variables. Keep project changes and final deliverables in their intended locations.";
@@ -20,8 +20,8 @@ function checkDirectory(path: string, privateAccess: boolean): void {
 	if (!stat.isDirectory() || stat.isSymbolicLink()) {
 		throw new Error(`Expected a directory, not a file or symlink: ${path}`);
 	}
-	if (process.getuid && (stat.uid !== process.getuid() || (stat.mode & (privateAccess ? 0o077 : 0o022)) !== 0)) {
-		throw new Error(`Scratchpad directory must be owned by you with ${privateAccess ? "0700" : "no group/other write"} permissions: ${path}`);
+	if (process.getuid && (stat.uid !== process.getuid() || (stat.mode & (privateAccess ? 0o077 : 0o002)) !== 0)) {
+		throw new Error(`Scratchpad directory must be owned by you with ${privateAccess ? "0700" : "no world write"} permissions: ${path}`);
 	}
 	accessSync(path, constants.R_OK | constants.W_OK | constants.X_OK);
 }
@@ -59,24 +59,79 @@ function prepareScratchpad(sessionId: string): string {
 	return path;
 }
 
+interface ScratchpadOwner {
+	id: symbol;
+	sessionManager: unknown;
+	isAlive: () => boolean;
+}
+
+function getScratchpadOwners(): Map<string, ScratchpadOwner> {
+	return ((globalThis as { __piScratchpadOwners?: Map<string, ScratchpadOwner> }).__piScratchpadOwners ??= new Map());
+}
+
+function isContextAlive(ctx: ExtensionContext | undefined): boolean {
+	if (!ctx) return false;
+	try {
+		void ctx.hasUI;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 export default function scratchpadExtension(pi: ExtensionAPI): void {
-	let active: { path: string; previous: string | undefined } | undefined;
+	const instanceId = Symbol("scratchpad-instance");
+	const owners = getScratchpadOwners();
+	let activeCtx: ExtensionContext | undefined;
+	let ownedSessionId: string | undefined;
+	let active: { path: string; previous: string | undefined; ownedEnv: boolean } | undefined;
 	let failure: string | undefined = "Scratchpad session has not started";
 
 	function release(): void {
-		if (active && process.env.PI_SCRATCHPAD_DIR === active.path) {
+		if (ownedSessionId && owners.get(ownedSessionId)?.id === instanceId) {
+			owners.delete(ownedSessionId);
+		}
+		ownedSessionId = undefined;
+		if (active?.ownedEnv && process.env.PI_SCRATCHPAD_DIR === active.path) {
 			if (active.previous === undefined) delete process.env.PI_SCRATCHPAD_DIR;
 			else process.env.PI_SCRATCHPAD_DIR = active.previous;
 		}
 		active = undefined;
+		activeCtx = undefined;
 	}
 
 	pi.on("session_start", (_event, ctx) => {
 		release();
+		activeCtx = ctx;
 		try {
-			const path = prepareScratchpad(ctx.sessionManager.getSessionId());
-			active = { path, previous: process.env.PI_SCRATCHPAD_DIR };
-			process.env.PI_SCRATCHPAD_DIR = path;
+			const sessionId = ctx.sessionManager.getSessionId();
+			const path = prepareScratchpad(sessionId);
+			const existingOwner = owners.get(path);
+			const isPersistedFn = (ctx.sessionManager as { isPersisted?: () => boolean }).isPersisted;
+			const isInMemorySideSession =
+				ctx.mode === "print" &&
+				typeof isPersistedFn === "function" &&
+				isPersistedFn.call(ctx.sessionManager) === false;
+			const isSecondaryInProcess =
+				isInMemorySideSession &&
+				existingOwner !== undefined &&
+				existingOwner.id !== instanceId &&
+				existingOwner.sessionManager !== ctx.sessionManager &&
+				existingOwner.isAlive();
+			if (isSecondaryInProcess) {
+				// Secondary side session (such as /btw) shares mainSessionId: keep the system prompt
+				// guideline identical without mutating global `process.env.PI_SCRATCHPAD_DIR`.
+				active = { path, previous: undefined, ownedEnv: false };
+			} else {
+				ownedSessionId = path;
+				owners.set(path, {
+					id: instanceId,
+					sessionManager: ctx.sessionManager,
+					isAlive: () => isContextAlive(activeCtx),
+				});
+				active = { path, previous: process.env.PI_SCRATCHPAD_DIR, ownedEnv: true };
+				process.env.PI_SCRATCHPAD_DIR = path;
+			}
 			failure = undefined;
 		} catch (error) {
 			failure = `Scratchpad disabled: ${error instanceof Error ? error.message : String(error)}`;

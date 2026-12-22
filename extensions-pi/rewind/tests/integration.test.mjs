@@ -516,3 +516,44 @@ test("an aborted run still persists its captures at agent_settled", async (t) =>
 	await reloaded.commands.get("rewind").handler("", commandCtx);
 	assert.equal(readFileSync(join(env.cwd, "a.txt"), "utf8"), "initial");
 });
+
+test("blocked/failed tool_call is rolled back on tool_execution_end and cancelled navigateTree leaves disk untouched", async (t) => {
+	const env = freshEnv(t);
+	mkdirSync(env.cwd, { recursive: true });
+	const sessionManager = createSessionManager();
+	sessionManager.append(userEntry("u1"));
+	const ctx = { hasUI: false, cwd: env.cwd, sessionManager };
+	const pi = createPiMock();
+	rewindExtension(pi);
+
+	await pi.emit("session_start", { type: "session_start" }, ctx);
+	await pi.emit("before_agent_start", { type: "before_agent_start" }, ctx);
+
+	// Blocked write on non-existent blocked.txt must NOT record { existed: false } once tool_execution_end reports isError.
+	await pi.emit("tool_call", { toolCallId: "blocked-1", toolName: "write", input: { path: "blocked.txt", content: "x" } }, ctx);
+	await pi.emit("tool_execution_end", { toolCallId: "blocked-1", toolName: "write", isError: true }, ctx);
+
+	// Real edit on real.txt succeeds.
+	writeFileSync(join(env.cwd, "real.txt"), "before");
+	await pi.emit("tool_call", { toolCallId: "ok-1", toolName: "edit", input: { path: "real.txt", edits: [] } }, ctx);
+	writeFileSync(join(env.cwd, "real.txt"), "after");
+	await pi.emit("tool_execution_end", { toolCallId: "ok-1", toolName: "edit", isError: false }, ctx);
+
+	await appendDraft(pi, sessionManager, ctx, "cp1");
+
+	// User later creates blocked.txt manually in their editor.
+	writeFileSync(join(env.cwd, "blocked.txt"), "user-created");
+
+	// Cancelled navigateTree must leave BOTH real.txt and blocked.txt untouched on disk.
+	const cancelledCmd = commandContext(env, sessionManager, "Restore code and conversation");
+	cancelledCmd.ctx.navigateTree = async () => ({ cancelled: true });
+	await pi.commands.get("rewind").handler("", cancelledCmd.ctx);
+	assert.equal(readFileSync(join(env.cwd, "real.txt"), "utf8"), "after");
+	assert.equal(readFileSync(join(env.cwd, "blocked.txt"), "utf8"), "user-created");
+
+	// Approved restore rewinds real.txt and never deletes user-created blocked.txt.
+	const okCmd = commandContext(env, sessionManager, "Restore code and conversation");
+	await pi.commands.get("rewind").handler("", okCmd.ctx);
+	assert.equal(readFileSync(join(env.cwd, "real.txt"), "utf8"), "before");
+	assert.equal(readFileSync(join(env.cwd, "blocked.txt"), "utf8"), "user-created");
+});

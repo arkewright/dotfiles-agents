@@ -295,3 +295,48 @@ test("enforces per-pair rate limit and cleans up empty directories on close", ()
 	b.close();
 	assert.equal(existsSync(root), false, "empty bus root removed on last close");
 });
+
+test("throwing onMail backs off watcher instead of livelocking and requeue preserves FIFO order", async () => {
+	const root = join(base, "livelock-guard");
+	const livePids = new Set([7001, 7002]);
+	const isAlive = (pid) => livePids.has(pid);
+
+	let attempts = 0;
+	let failDelivery = true;
+	const received = [];
+	const sender = new AgentBusClient({ rootDir: root, cwd: "/home/u/s", home: "/home/u", pid: 7001, isAlive, pollIntervalMs: 200 });
+	const receiver = new AgentBusClient({
+		rootDir: root,
+		cwd: "/home/u/r",
+		home: "/home/u",
+		pid: 7002,
+		isAlive,
+		pollIntervalMs: 200,
+		onMail: (m) => {
+			attempts++;
+			if (failDelivery) throw new Error("runtime temporarily stale");
+			received.push(m);
+		},
+	});
+
+	sender.send("~/r", "first");
+	sender.send("~/r", "second");
+	await new Promise((resolve) => setTimeout(resolve, 120));
+	assert.ok(attempts < 10, `expected bounded retries instead of fs.watch livelock, got ${attempts}`);
+
+	failDelivery = false;
+	receiver.resume("none", 0);
+	await waitFor(() => received.length === 2);
+	assert.deepEqual(received.map((m) => m.message), ["first", "second"]);
+
+	// Requeueing the first message places it ahead of later messages in FIFO order.
+	receiver.pause("hold");
+	sender.send("~/r", "third");
+	receiver.requeue(received[0]);
+	received.length = 0;
+	receiver.resume("hold", 0);
+	assert.deepEqual(received.map((m) => m.message), ["first", "third"]);
+
+	sender.close();
+	receiver.close();
+});

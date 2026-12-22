@@ -106,20 +106,62 @@ function proxyAuthorization(upstream: URL): string | undefined {
 	return `Basic ${Buffer.from(credentials).toString("base64")}`;
 }
 
+const TUNNEL_CONNECT_TIMEOUT_MS = 30_000;
+
 /** Open a raw TCP tunnel to host:port, through the upstream proxy when one applies. */
-function openTunnel(host: string, port: number, address: string | undefined, env: NodeJS.ProcessEnv): Promise<Socket> {
+function openTunnel(
+	host: string,
+	port: number,
+	address: string | undefined,
+	env: NodeJS.ProcessEnv,
+	pendingSockets: Set<Socket>,
+): Promise<Socket> {
 	const upstream = upstreamFor(host, true, env);
 	return new Promise((resolve, reject) => {
-		if (!upstream) {
-			if (!address) {
-				reject(new Error(`cannot resolve ${host}`));
-				return;
-			}
-			const socket = connect(port, address, () => resolve(socket));
-			socket.once("error", reject);
+		if (!upstream && !address) {
+			reject(new Error(`cannot resolve ${host}`));
 			return;
 		}
-		const socket = connect(Number(upstream.port || 80), upstream.hostname, () => {
+		let settled = false;
+		const socket = !upstream
+			? connect(port, address!)
+			: connect(Number(upstream.port || 80), upstream.hostname);
+		pendingSockets.add(socket);
+
+		const timer = setTimeout(() => {
+			fail(new Error(`connect timed out after ${TUNNEL_CONNECT_TIMEOUT_MS / 1000}s`));
+		}, TUNNEL_CONNECT_TIMEOUT_MS);
+		timer.unref?.();
+
+		const cleanup = () => {
+			clearTimeout(timer);
+			pendingSockets.delete(socket);
+			socket.off("error", fail);
+		};
+		const succeed = () => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			resolve(socket);
+		};
+		const fail = (error: Error) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			socket.destroy();
+			reject(error);
+		};
+		socket.once("error", fail);
+		socket.once("close", () => {
+			if (!settled) fail(new Error("tunnel closed before connecting"));
+		});
+
+		if (!upstream) {
+			socket.once("connect", succeed);
+			return;
+		}
+
+		socket.once("connect", () => {
 			const authority = `${isIP(host) === 6 ? `[${host}]` : host}:${port}`;
 			const auth = proxyAuthorization(upstream);
 			socket.write(
@@ -142,15 +184,9 @@ function openTunnel(host: string, port: number, address: string | undefined, env
 			}
 			const rest = head.subarray(end + 4);
 			if (rest.length > 0) socket.unshift(rest);
-			socket.off("error", fail);
-			resolve(socket);
-		};
-		const fail = (error: Error) => {
-			socket.destroy();
-			reject(error);
+			succeed();
 		};
 		socket.on("data", onData);
-		socket.once("error", fail);
 	});
 }
 
@@ -164,6 +200,8 @@ function parseAuthority(authority: string): { host: string; port: number } | und
 }
 
 function refuse(socket: Socket, status: string, reason: string): void {
+	socket.on("error", () => socket.destroy());
+	if (socket.destroyed) return;
 	socket.end(`HTTP/1.1 ${status}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\npi-sandbox fetch-only: ${reason}\n`);
 }
 
@@ -171,15 +209,26 @@ export async function startProxy(socketPath: string, env: NodeJS.ProcessEnv = pr
 	const hosts = new Set<string>();
 	const denied = new Map<string, string>();
 	const connections = new Set<Socket>();
+	const pendingSockets = new Set<Socket>();
+	const inflightRequests = new Set<ReturnType<typeof httpRequest>>();
 	const server = createServer();
+	let closing = false;
 
 	server.on("connection", (socket: Socket) => {
+		if (closing) {
+			socket.destroy();
+			return;
+		}
 		connections.add(socket);
 		socket.once("close", () => connections.delete(socket));
 	});
 
 	server.on("connect", async (req: IncomingMessage, client: Socket, head: Buffer) => {
 		client.on("error", () => client.destroy());
+		if (closing || client.destroyed) {
+			client.destroy();
+			return;
+		}
 		const target = parseAuthority(req.url ?? "");
 		if (!target) {
 			refuse(client, "400 Bad Request", "malformed CONNECT target");
@@ -187,6 +236,10 @@ export async function startProxy(socketPath: string, env: NodeJS.ProcessEnv = pr
 		}
 		const label = `${target.host}:${target.port}`;
 		const check = await checkDestination(target.host);
+		if (closing || client.destroyed) {
+			client.destroy();
+			return;
+		}
 		if (!check.ok) {
 			denied.set(label, check.reason);
 			refuse(client, "403 Forbidden", `${label} is blocked (${check.reason})`);
@@ -194,9 +247,16 @@ export async function startProxy(socketPath: string, env: NodeJS.ProcessEnv = pr
 		}
 		let remote: Socket;
 		try {
-			remote = await openTunnel(target.host, target.port, check.address, env);
+			remote = await openTunnel(target.host, target.port, check.address, env, pendingSockets);
 		} catch (error) {
-			refuse(client, "502 Bad Gateway", error instanceof Error ? error.message : String(error));
+			if (!closing && !client.destroyed) {
+				refuse(client, "502 Bad Gateway", error instanceof Error ? error.message : String(error));
+			}
+			return;
+		}
+		if (closing || client.destroyed) {
+			remote.destroy();
+			client.destroy();
 			return;
 		}
 		hosts.add(label);
@@ -212,6 +272,12 @@ export async function startProxy(socketPath: string, env: NodeJS.ProcessEnv = pr
 	});
 
 	server.on("request", async (req: IncomingMessage, res: ServerResponse) => {
+		req.on("error", () => res.destroy());
+		res.on("error", () => {});
+		if (closing || req.destroyed || res.destroyed) {
+			res.destroy();
+			return;
+		}
 		let url: URL;
 		try {
 			url = new URL(req.url ?? "");
@@ -227,6 +293,10 @@ export async function startProxy(socketPath: string, env: NodeJS.ProcessEnv = pr
 		const port = Number(url.port || 80);
 		const label = `${host}:${port}`;
 		const check = await checkDestination(host);
+		if (closing || req.destroyed || res.destroyed) {
+			res.destroy();
+			return;
+		}
 		if (!check.ok) {
 			denied.set(label, check.reason);
 			res.writeHead(403, { "content-type": "text/plain" }).end(`pi-sandbox fetch-only: ${label} is blocked (${check.reason})\n`);
@@ -248,13 +318,31 @@ export async function startProxy(socketPath: string, env: NodeJS.ProcessEnv = pr
 				? { host: upstream.hostname, port: Number(upstream.port || 80), method: req.method, path: url.href, headers }
 				: { host: check.address, port, method: req.method, path: `${url.pathname}${url.search}`, headers },
 			(incoming) => {
+				incoming.on("error", (err) => res.destroy(err));
+				if (closing || res.destroyed) {
+					incoming.destroy();
+					return;
+				}
 				res.writeHead(incoming.statusCode ?? 502, incoming.headers);
 				incoming.pipe(res);
 			},
 		);
+		inflightRequests.add(outgoing);
+		const releaseOutgoing = () => inflightRequests.delete(outgoing);
+		outgoing.once("close", releaseOutgoing);
+		res.once("close", () => {
+			releaseOutgoing();
+			if (!res.writableEnded) outgoing.destroy();
+		});
 		outgoing.on("error", (error) => {
-			if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
-			res.end(`pi-sandbox fetch-only: ${error.message}\n`);
+			releaseOutgoing();
+			if (res.destroyed) return;
+			if (!res.headersSent) {
+				res.writeHead(502, { "content-type": "text/plain" });
+				res.end(`pi-sandbox fetch-only: ${error.message}\n`);
+			} else {
+				res.destroy(error);
+			}
 		});
 		req.pipe(outgoing);
 	});
@@ -277,8 +365,12 @@ export async function startProxy(socketPath: string, env: NodeJS.ProcessEnv = pr
 		denied,
 		close() {
 			closed ??= new Promise<void>((resolve) => {
+				closing = true;
 				server.close(() => resolve());
 				for (const socket of connections) socket.destroy();
+				for (const socket of pendingSockets) socket.destroy();
+				for (const req of inflightRequests) req.destroy();
+				inflightRequests.clear();
 			});
 			return closed;
 		},

@@ -306,6 +306,8 @@ export class AgentBusClient {
 	private watcher: FSWatcher | undefined;
 	private pollTimer: NodeJS.Timeout | undefined;
 	private drainTimer: NodeJS.Timeout | undefined;
+	private draining = false;
+	private backoffUntil = 0;
 	private readonly pausedReasons = new Set<string>();
 	private readonly sendHistory = new Map<string, number[]>();
 	private readonly pollIntervalMs: number;
@@ -459,7 +461,9 @@ export class AgentBusClient {
 		ensurePrivateDir(this._inboxDir);
 		try {
 			this.watcher = watch(this._inboxDir, () => {
-				this.drain();
+				if (!this.draining && Date.now() >= this.backoffUntil) {
+					this.drain();
+				}
 			});
 			this.watcher.on("error", () => {
 				// Fallback polling continues if fs.watch errors.
@@ -468,7 +472,11 @@ export class AgentBusClient {
 		} catch {
 			// Fallback polling covers environments where fs.watch is unavailable.
 		}
-		this.pollTimer = setInterval(() => this.drain(), this.pollIntervalMs);
+		this.pollTimer = setInterval(() => {
+			if (!this.draining && Date.now() >= this.backoffUntil) {
+				this.drain();
+			}
+		}, this.pollIntervalMs);
 		this.pollTimer.unref();
 	}
 
@@ -521,6 +529,7 @@ export class AgentBusClient {
 	/** Clear a pause reason; once all reasons clear, drain pending inbox messages (optionally after a short delay). */
 	resume(reason: string, delayMs = 0): void {
 		this.pausedReasons.delete(reason);
+		this.backoffUntil = 0;
 		if (this._closed || this.pausedReasons.size > 0) return;
 		if (delayMs <= 0) {
 			this.drain();
@@ -534,58 +543,74 @@ export class AgentBusClient {
 		this.drainTimer.unref();
 	}
 
+	/** Re-insert an unconfirmed message back into this client's inbox preserving FIFO timestamp/seq order. */
+	requeue(mail: MailMessage): void {
+		if (this._closed) return;
+		ensurePrivateDir(this._inboxDir);
+		const fileName = `${String(mail.timestamp).padStart(15, "0")}-${String(mail.seq).padStart(6, "0")}-${mail.id}.json`;
+		const dest = join(this._inboxDir, fileName);
+		writeJsonAtomic(dest, mail);
+	}
+
 	/** Deliver all queued inbox files in FIFO order unless paused or closed. */
 	drain(): number {
-		if (this._closed || this.pausedReasons.size > 0) return 0;
-		let files: string[];
+		if (this._closed || this.pausedReasons.size > 0 || this.draining) return 0;
+		this.draining = true;
 		try {
-			files = readdirSync(this._inboxDir)
-				.filter((name) => name.endsWith(".json") && !name.startsWith("."))
-				.sort();
-		} catch {
-			return 0;
-		}
-
-		let delivered = 0;
-		for (const file of files) {
-			if (this._closed || this.pausedReasons.size > 0) break;
-			const src = join(this._inboxDir, file);
-			const processing = join(this._inboxDir, `.proc.${this.pid}.${file}`);
+			let files: string[];
 			try {
-				renameSync(src, processing);
+				files = readdirSync(this._inboxDir)
+					.filter((name) => name.endsWith(".json") && !name.startsWith("."))
+					.sort();
 			} catch {
-				continue; // Already claimed or gone.
+				return 0;
 			}
 
-			let mail: MailMessage;
-			try {
-				mail = JSON.parse(readFileSync(processing, "utf8")) as MailMessage;
-			} catch {
-				rmSync(processing, { force: true });
-				continue;
-			}
-
-			if (mail.toInstanceId !== undefined && mail.toInstanceId !== this._record.instanceId) {
-				// Stale mail written during a send/close race for a previous owner of this agent name.
-				rmSync(processing, { force: true });
-				continue;
-			}
-
-			try {
-				this.onMail(mail);
-				rmSync(processing, { force: true });
-				delivered++;
-			} catch {
-				// Restore unread file so a reloaded runtime can deliver it without loss.
+			let delivered = 0;
+			for (const file of files) {
+				if (this._closed || this.pausedReasons.size > 0) break;
+				const src = join(this._inboxDir, file);
+				const processing = join(this._inboxDir, `.proc.${this.pid}.${file}`);
 				try {
-					renameSync(processing, src);
+					renameSync(src, processing);
+				} catch {
+					continue; // Already claimed or gone.
+				}
+
+				let mail: MailMessage;
+				try {
+					mail = JSON.parse(readFileSync(processing, "utf8")) as MailMessage;
 				} catch {
 					rmSync(processing, { force: true });
+					continue;
 				}
-				break;
+
+				if (mail.toInstanceId !== undefined && mail.toInstanceId !== this._record.instanceId) {
+					// Stale mail written during a send/close race for a previous owner of this agent name.
+					rmSync(processing, { force: true });
+					continue;
+				}
+
+				try {
+					this.onMail(mail);
+					rmSync(processing, { force: true });
+					this.backoffUntil = 0;
+					delivered++;
+				} catch {
+					// Restore unread file and back off watcher re-triggers so a stale runtime never spins at 100% CPU.
+					this.backoffUntil = Date.now() + Math.max(50, Math.min(250, this.pollIntervalMs));
+					try {
+						renameSync(processing, src);
+					} catch {
+						rmSync(processing, { force: true });
+					}
+					break;
+				}
 			}
+			return delivered;
+		} finally {
+			this.draining = false;
 		}
-		return delivered;
 	}
 
 	listPeers(): PeerRecord[] {
@@ -694,30 +719,30 @@ export class AgentBusClient {
 		// Unregister old peer file before draining/migrating oldInboxDir so new sends target newName.
 		rmSync(oldPeerPath, { force: true });
 
-		// Migrate any unread mail files to the new inbox before switching watchers.
-		try {
-			for (const file of readdirSync(oldInboxDir)) {
-				if (file.startsWith(".")) continue;
-				try {
-					renameSync(join(oldInboxDir, file), join(claimed.inboxDir, file));
-				} catch {
-					// Ignore races.
+		// Migrate any unread mail files to the new inbox before and after switching watchers.
+		const migrateOldInbox = () => {
+			try {
+				for (const file of readdirSync(oldInboxDir)) {
+					if (file.startsWith(".")) continue;
+					try {
+						renameSync(join(oldInboxDir, file), join(claimed.inboxDir, file));
+					} catch {
+						// Ignore races.
+					}
 				}
+			} catch {
+				// Old inbox missing or empty.
 			}
-		} catch {
-			// Old inbox missing or empty.
-		}
+		};
+		migrateOldInbox();
 
 		this._name = claimed.record.name;
 		this._peerPath = claimed.peerPath;
 		this._inboxDir = claimed.inboxDir;
 		this._record = claimed.record;
 		this.startWatching();
-		try {
-			rmSync(oldInboxDir, { recursive: true, force: true });
-		} catch {
-			tryRmdir(oldInboxDir);
-		}
+		migrateOldInbox();
+		tryRmdir(oldInboxDir);
 		this.drain();
 		return this._name;
 	}
@@ -770,7 +795,10 @@ export class AgentBusClient {
 		this.stopWatching();
 		const paths = busPaths(this.rootDir, this._bus);
 		const existing = readPeerFile(this._peerPath);
-		if (!existing || existing.pid === this.pid) {
+		const ownsPeer =
+			existing !== undefined &&
+			(existing.instanceId ? existing.instanceId === this.instanceId : existing.pid === this.pid);
+		if (ownsPeer) {
 			rmSync(this._peerPath, { force: true });
 			try {
 				rmSync(this._inboxDir, { recursive: true, force: true });

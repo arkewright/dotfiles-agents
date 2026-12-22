@@ -93,7 +93,6 @@ export class AutoReviewer implements Reviewer {
 	private cancel: AbortController | undefined;
 	private disposed = false;
 	private cleanupFailed = false;
-	private budget: { requests: number; tools: number; usage: ReviewUsage } | undefined;
 
 	constructor(options: AutoReviewerOptions) {
 		this.options = options;
@@ -121,28 +120,55 @@ export class AutoReviewer implements Reviewer {
 	dispose(): void { this.disposed = true; this.reset(); }
 
 	async review(request: ReviewRequest, ctx: ExtensionContext): Promise<Verdict> {
+		let callSignal: AbortSignal | undefined;
+		try {
+			callSignal = ctx.signal;
+		} catch {
+			return { kind: "deny", source: "auto", cancelled: true, feedback: "Review cancelled" };
+		}
 		const started = performance.now();
 		const usage: ReviewUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } };
 		let verdict: Verdict;
 		try {
-			verdict = await this.run(request, ctx, usage);
+			verdict = await this.run(request, ctx, callSignal, usage);
 		} catch (error) {
 			this.dropAgent();
 			this.previous = [];
 			const message = error instanceof Error ? error.message : "Reviewer failed";
-			verdict = { kind: "deny", source: "auto", feedback: `Automatic review unavailable: ${plain(message).slice(0, 1000)}`, cancelled: ctx.signal?.aborted || this.disposed || error instanceof ReviewCancelled };
+			verdict = { kind: "deny", source: "auto", feedback: `Automatic review unavailable: ${plain(message).slice(0, 1000)}`, cancelled: Boolean(callSignal?.aborted) || this.disposed || error instanceof ReviewCancelled };
 		}
 		this.options.record?.({ toolCallId: request.toolCallId, model: this.modelName, decision: verdict.kind === "approve" ? "approve" : "deny", reason: verdict.kind === "deny" ? verdict.feedback ?? "Denied" : verdict.kind === "approve" ? verdict.reason ?? "Approved" : "Approved", elapsedMs: Math.round(performance.now() - started), usage: structuredClone(usage) });
 		return verdict;
 	}
 
-	private async run(request: ReviewRequest, ctx: ExtensionContext, usage: ReviewUsage): Promise<Verdict> {
-		if (this.disposed || ctx.signal?.aborted) return { kind: "deny", source: "auto", cancelled: true, feedback: "Review cancelled" };
-		if (this.pending) throw new Error("Previous reviewer request is still stopping");
+	private async run(
+		request: ReviewRequest,
+		ctx: ExtensionContext,
+		callSignal: AbortSignal | undefined,
+		usage: ReviewUsage,
+	): Promise<Verdict> {
+		if (this.disposed || callSignal?.aborted) return { kind: "deny", source: "auto", cancelled: true, feedback: "Review cancelled" };
+		if (this.pending) {
+			// Allow a cooperatively aborted previous Agent loop a brief microtask/turn window to finish unwinding.
+			const draining = this.pending;
+			let drainTimer: ReturnType<typeof setTimeout> | undefined;
+			await Promise.race([
+				draining.catch(() => {}),
+				new Promise<void>((resolve) => {
+					drainTimer = setTimeout(resolve, 150);
+					drainTimer.unref?.();
+				}),
+			]).finally(() => {
+				if (drainTimer) clearTimeout(drainTimer);
+			});
+			if (this.disposed || callSignal?.aborted) return { kind: "deny", source: "auto", cancelled: true, feedback: "Review cancelled" };
+			if (this.pending as Promise<void> | undefined) throw new Error("Previous reviewer request is still stopping");
+		}
 		if (this.cleanupFailed) throw new Error("Reviewer resource cleanup failed; further automatic requests are blocked");
 		const slash = this.modelName.indexOf("/");
-		const model = ctx.modelRegistry.find(this.modelName.slice(0, slash), this.modelName.slice(slash + 1));
-		if (!model || !ctx.modelRegistry.hasConfiguredAuth(model)) throw new Error(`Model or credentials unavailable for ${this.modelName}`);
+		const modelRegistry = ctx.modelRegistry;
+		const model = modelRegistry.find(this.modelName.slice(0, slash), this.modelName.slice(slash + 1));
+		if (!model || !modelRegistry.hasConfiguredAuth(model)) throw new Error(`Model or credentials unavailable for ${this.modelName}`);
 		const maxBytes = Math.min(this.limits.contextBytes, model.contextWindow - 16 * 1024);
 		if (maxBytes <= 0) throw new Error("Reviewer model context is too small");
 		const branch = ctx.sessionManager.getBranch();
@@ -161,7 +187,7 @@ export class AutoReviewer implements Reviewer {
 		if (changed) {
 			this.dropAgent();
 			if (this.cleanupFailed) throw new Error("Reviewer resource cleanup failed; further automatic requests are blocked");
-			this.agent = this.makeAgent(ctx, model, maxBytes);
+			this.agent = this.makeAgent(ctx.cwd, ctx.sessionManager.getSessionId(), modelRegistry, model, maxBytes);
 			this.previous = [];
 			this.identity = identity;
 		}
@@ -175,13 +201,16 @@ export class AutoReviewer implements Reviewer {
 			this.previous = [];
 			throw new Error("Reviewer transcript is full; retry with compacted main context");
 		}
-		this.budget = { requests: 0, tools: 0, usage };
+		const runBudget = { requests: 0, tools: 0, usage };
 		const controller = new AbortController();
 		this.cancel = controller;
+		const agentState = agent as unknown as { __runState?: { budget: typeof runBudget; controller: AbortController } };
+		agentState.__runState = { budget: runBudget, controller };
 		const abort = () => controller.abort(new ReviewCancelled("Review cancelled"));
-		ctx.signal?.addEventListener("abort", abort, { once: true });
-		if (ctx.signal?.aborted) abort();
+		callSignal?.addEventListener("abort", abort, { once: true });
+		if (callSignal?.aborted) abort();
 		const timer = setTimeout(() => controller.abort(new Error("Reviewer exceeded its time budget")), this.limits.timeoutMs);
+		timer.unref?.();
 		let rejectAbort: ((error: unknown) => void) | undefined;
 		const onAbort = () => { agent.abort(); rejectAbort?.(controller.signal.reason); };
 		const aborted = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
@@ -190,7 +219,12 @@ export class AutoReviewer implements Reviewer {
 			if (controller.signal.aborted) throw controller.signal.reason;
 			const pending = agent.prompt(prompt);
 			this.pending = pending;
-			void pending.then(() => { if (this.pending === pending) this.pending = undefined; }, () => { if (this.pending === pending) this.pending = undefined; });
+			void pending.finally(() => {
+				if (this.pending === pending) this.pending = undefined;
+				if (this.agent !== agent || this.disposed) {
+					try { cleanupSessionResources(agent.sessionId); } catch { this.cleanupFailed = true; }
+				}
+			});
 			await Promise.race([pending, aborted]);
 			if (controller.signal.aborted) throw controller.signal.reason;
 			const last = agent.state.messages.at(-1);
@@ -200,29 +234,42 @@ export class AutoReviewer implements Reviewer {
 			return verdict;
 		} finally {
 			clearTimeout(timer);
-			ctx.signal?.removeEventListener("abort", abort);
+			callSignal?.removeEventListener("abort", abort);
 			controller.signal.removeEventListener("abort", onAbort);
+			if (agentState.__runState?.controller === controller) agentState.__runState = undefined;
 			if (this.cancel === controller) this.cancel = undefined;
 		}
 	}
 
-	private makeAgent(ctx: ExtensionContext, model: NonNullable<ExtensionContext["model"]>, maxBytes: number): Agent {
+	private makeAgent(
+		cwd: string,
+		parentSessionId: string,
+		modelRegistry: ExtensionContext["modelRegistry"],
+		model: NonNullable<ExtensionContext["model"]>,
+		maxBytes: number,
+	): Agent {
 		const agent = new Agent({
-			initialState: { systemPrompt: PROMPT, model, thinkingLevel: this.options.thinking ?? DEFAULT_REVIEWER_THINKING, tools: (this.options.createTools ?? createReviewTools)(ctx.cwd) },
-			sessionId: `${ctx.sessionManager.getSessionId()}.sandbox-review.${randomUUID()}`,
+			initialState: { systemPrompt: PROMPT, model, thinkingLevel: this.options.thinking ?? DEFAULT_REVIEWER_THINKING, tools: (this.options.createTools ?? createReviewTools)(cwd) },
+			sessionId: `${parentSessionId}.sandbox-review.${randomUUID()}`,
 			streamFn: (selected, context, options) => {
-				const budget = this.budget;
+				const runState = (agent as unknown as { __runState?: { budget: { requests: number; tools: number; usage: ReviewUsage }; controller: AbortController } }).__runState;
+				if (options?.signal?.aborted || this.disposed || this.agent !== agent || runState?.controller.signal.aborted) {
+					throw new ReviewCancelled("Review cancelled");
+				}
+				const budget = runState?.budget;
 				if (!budget || ++budget.requests > this.limits.requests) throw new Error("Reviewer exhausted its request budget");
 				reviewJson(context, maxBytes);
-				return ctx.modelRegistry.streamSimple(selected, context, { ...options, maxTokens: this.limits.outputTokens });
+				return modelRegistry.streamSimple(selected, context, { ...options, maxTokens: this.limits.outputTokens });
 			},
 		});
 		agent.subscribe((event) => {
-			if (event.type === "tool_execution_end" && event.isError) this.cancel?.abort(new Error("Reviewer investigation failed; the query could not be completed"));
+			const runState = (agent as unknown as { __runState?: { budget: { requests: number; tools: number; usage: ReviewUsage }; controller: AbortController } }).__runState;
+			if (event.type === "tool_execution_end" && event.isError) runState?.controller.abort(new Error("Reviewer investigation failed; the query could not be completed"));
 			if (event.type === "message_update" || event.type === "message_end" && event.message.role === "assistant") reviewJson(event.message, 32 * 1024);
 			if (event.type !== "message_end" || event.message.role !== "assistant") return;
 			const message = event.message as AssistantMessage;
-			const budget = this.budget!;
+			const budget = runState?.budget;
+			if (!budget) return;
 			for (const block of message.content) if (block.type === "toolCall") {
 				if (!REVIEW_TOOL_NAMES.has(block.name) || ++budget.tools > this.limits.tools) throw new Error("Reviewer exceeded its read-only tool budget");
 			}

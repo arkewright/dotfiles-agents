@@ -125,43 +125,122 @@ function sideTweaks(mainSessionId: string) {
 	};
 }
 
-/** Fork the whole current branch into a private, read-only session that shares the main prefix. */
-async function createSideSession(ctx: ExtensionCommandContext, activeTools: readonly string[]): Promise<AgentSession> {
-	const mainSessionId = ctx.sessionManager.getSessionId();
-	const branch = ctx.sessionManager.getBranch();
-	const resourceLoader = new DefaultResourceLoader({
-		cwd: ctx.cwd,
-		agentDir: getAgentDir(),
-		extensionFactories: [sideTweaks(mainSessionId)],
-	});
-	// Reuse the main session's trust decision so project resources match (and no prompt appears).
-	await resourceLoader.reload({ resolveProjectTrust: async () => ctx.isProjectTrusted() });
+interface SideSessionSnapshot {
+	mainSessionId: string;
+	branch: ReturnType<ExtensionCommandContext["sessionManager"]["getBranch"]>;
+	cwd: string;
+	model: ExtensionCommandContext["model"];
+	thinkingLevel: ExtensionCommandContext["thinkingLevel"];
+	isTrusted: boolean;
+}
 
-	const { session } = await createAgentSession({
+function captureSideSessionSnapshot(ctx: ExtensionCommandContext): SideSessionSnapshot {
+	return {
+		mainSessionId: ctx.sessionManager.getSessionId(),
+		branch: ctx.sessionManager.getBranch(),
 		cwd: ctx.cwd,
 		model: ctx.model,
-		...(ctx.thinkingLevel ? { thinkingLevel: ctx.thinkingLevel } : {}),
+		thinkingLevel: ctx.thinkingLevel,
+		isTrusted: ctx.isProjectTrusted(),
+	};
+}
+
+/** Gracefully abort, run extension `session_shutdown` hooks, and dispose a side `AgentSession`. */
+async function teardownSideSession(session: AgentSession | undefined): Promise<void> {
+	if (!session) return;
+	try {
+		await session.abort();
+	} catch {
+		// Best-effort abort during teardown.
+	}
+	try {
+		const runner = (
+			session as unknown as {
+				extensionRunner?: {
+					hasHandlers?: (event: string) => boolean;
+					emit?: (event: unknown) => Promise<unknown>;
+				};
+			}
+		).extensionRunner;
+		if (runner?.hasHandlers?.("session_shutdown")) {
+			await runner.emit?.({ type: "session_shutdown", reason: "quit" });
+		}
+	} catch {
+		// Ignore shutdown handler errors during side-session disposal.
+	}
+	try {
+		session.dispose();
+	} catch {
+		// Already disposed.
+	}
+}
+
+/** Fork the whole current branch into a private, read-only session that shares the main prefix. */
+async function createSideSession(
+	snapshot: SideSessionSnapshot,
+	activeTools: readonly string[],
+	isCancelled?: () => boolean,
+): Promise<AgentSession | undefined> {
+	const resourceLoader = new DefaultResourceLoader({
+		cwd: snapshot.cwd,
+		agentDir: getAgentDir(),
+		extensionFactories: [sideTweaks(snapshot.mainSessionId)],
+	});
+	// Reuse the main session's trust decision so project resources match (and no prompt appears).
+	await resourceLoader.reload({ resolveProjectTrust: async () => snapshot.isTrusted });
+	if (isCancelled?.()) return undefined;
+
+	const { session } = await createAgentSession({
+		cwd: snapshot.cwd,
+		model: snapshot.model,
+		...(snapshot.thinkingLevel ? { thinkingLevel: snapshot.thinkingLevel } : {}),
 		tools: [...activeTools],
 		// Reuse the main session id: extensions and the base prompt may embed it (e.g. the
 		// scratchpad path), and the provider cache key derives from it. A fresh id would
 		// change the system prompt and break the shared prefix.
-		sessionManager: SessionManager.inMemory(ctx.cwd, { id: mainSessionId }, branch),
+		sessionManager: SessionManager.inMemory(snapshot.cwd, { id: snapshot.mainSessionId }, snapshot.branch),
 		resourceLoader,
 	});
+	if (isCancelled?.()) {
+		session.dispose();
+		return undefined;
+	}
 	// The SDK does not bind extensions, so the injected read-only tool_call guard (and any
 	// other tool hooks) would never run. `print` mode keeps extensions off the TUI.
 	await session.bindExtensions({ mode: "print" });
+	if (isCancelled?.()) {
+		await teardownSideSession(session);
+		return undefined;
+	}
 	return session;
 }
 
 /** Headless path: print the answer on stdout for print / RPC modes. */
-async function runHeadless(ctx: ExtensionCommandContext, activeTools: readonly string[], question: string): Promise<void> {
-	const session = await createSideSession(ctx, activeTools);
+async function runHeadless(
+	snapshot: SideSessionSnapshot,
+	activeTools: readonly string[],
+	question: string,
+	activeCleanups: Set<() => Promise<void>>,
+): Promise<void> {
+	let cancelled = false;
+	let session: AgentSession | undefined;
+	let teardownPromise: Promise<void> | undefined;
+	const cleanup = (): Promise<void> => {
+		cancelled = true;
+		teardownPromise ??= teardownSideSession(session);
+		return teardownPromise;
+	};
+	activeCleanups.add(cleanup);
 	try {
+		session = await createSideSession(snapshot, activeTools, () => cancelled);
+		if (!session || cancelled) return;
 		await session.prompt(question, { expandPromptTemplates: false });
-		process.stdout.write(`${session.getLastAssistantText() ?? "(no answer)"}\n`);
+		if (!cancelled) {
+			process.stdout.write(`${session.getLastAssistantText() ?? "(no answer)"}\n`);
+		}
 	} finally {
-		session.dispose();
+		activeCleanups.delete(cleanup);
+		await cleanup();
 	}
 }
 
@@ -351,6 +430,10 @@ class BtwView implements Component, Focusable {
 		this.transcript.invalidate();
 	}
 
+	dispose(): void {
+		this.close();
+	}
+
 	private buildBody(contentW: number): readonly string[] {
 		if (this.errorText) {
 			return wrapTextWithAnsi(this.theme.fg("error", this.errorText), contentW);
@@ -365,59 +448,96 @@ class BtwView implements Component, Focusable {
 
 async function runInteractive(
 	ctx: ExtensionCommandContext,
+	snapshot: SideSessionSnapshot,
 	activeTools: readonly string[],
 	question: string,
 	modelLabel: string,
 	hideThinkingBlock: boolean,
+	activeCleanups: Set<() => Promise<void>>,
 ): Promise<void> {
 	let session: AgentSession | undefined;
 	let cancelled = false;
+	let closed = false;
+	let teardownPromise: Promise<void> | undefined;
+	let finishOverlay: (() => void) | undefined;
 
-	await ctx.ui.custom<void>(
-		(tui, theme, _keybindings, done) => {
-			const close = () => {
-				cancelled = true;
-				session?.dispose();
-				done(undefined);
-			};
-			const view = new BtwView(tui, theme, ctx.cwd, question, modelLabel, hideThinkingBlock, close);
+	const cleanup = (): Promise<void> => {
+		cancelled = true;
+		finishOverlay?.();
+		if (session) {
+			const target = session;
+			session = undefined;
+			teardownPromise ??= teardownSideSession(target);
+		}
+		return teardownPromise ?? Promise.resolve();
+	};
+	activeCleanups.add(cleanup);
 
-			void (async () => {
-				try {
-					session = await createSideSession(ctx, activeTools);
-					if (cancelled) {
-						session.dispose();
-						return;
-					}
-					view.setSession(session);
-					const unsubscribe = session.subscribe((event) => view.handleEvent(event));
+	try {
+		await ctx.ui.custom<void>(
+			(tui, theme, _keybindings, done) => {
+				finishOverlay = () => {
+					if (closed) return;
+					closed = true;
+					done(undefined);
+				};
+				const close = () => {
+					void cleanup();
+				};
+				const view = new BtwView(tui, theme, snapshot.cwd, question, modelLabel, hideThinkingBlock, close);
+
+				void (async () => {
 					try {
-						view.setStatus("asking…");
-						tui.requestRender();
-						await session.prompt(question, { expandPromptTemplates: false });
-					} finally {
-						unsubscribe();
+						const created = await createSideSession(snapshot, activeTools, () => cancelled);
+						if (!created || cancelled) {
+							await teardownSideSession(created);
+							return;
+						}
+						session = created;
+						view.setSession(created);
+						const unsubscribe = created.subscribe((event) => {
+							if (!cancelled) view.handleEvent(event);
+						});
+						try {
+							view.setStatus("asking…");
+							tui.requestRender();
+							await created.prompt(question, { expandPromptTemplates: false });
+						} finally {
+							unsubscribe();
+						}
+						if (!cancelled) {
+							view.setStatus("done");
+							tui.requestRender();
+						}
+					} catch (error) {
+						if (!cancelled) {
+							view.fail(error instanceof Error ? error.message : String(error));
+						}
 					}
-					view.setStatus("done");
-					tui.requestRender();
-				} catch (error) {
-					view.fail(error instanceof Error ? error.message : String(error));
-				}
-			})();
+				})();
 
-			return view;
-		},
-		{
-			overlay: true,
-			overlayOptions: { anchor: "center", width: "94%", maxHeight: "94%", margin: 1 },
-		},
-	);
-
-	cancelled = true;
-	session?.dispose();
+				return view;
+			},
+			{
+				overlay: true,
+				overlayOptions: { anchor: "center", width: "94%", maxHeight: "94%", margin: 1 },
+			},
+		);
+	} finally {
+		activeCleanups.delete(cleanup);
+		await cleanup();
+	}
 }
 
 export default function btw(pi: ExtensionAPI) {
+	const activeCleanups = new Set<() => Promise<void>>();
+
+	pi.on("session_shutdown", async () => {
+		const cleanups = [...activeCleanups];
+		activeCleanups.clear();
+		await Promise.allSettled(cleanups.map((fn) => fn()));
+	});
+
 	pi.registerCommand("btw", {
 		description: "Ask a side question in a read-only fork that reuses the main prompt cache",
 		handler: async (args, ctx) => {
@@ -432,22 +552,33 @@ export default function btw(pi: ExtensionAPI) {
 			}
 
 			const activeTools = pi.getActiveTools();
+			const snapshot = captureSideSessionSnapshot(ctx);
 			try {
 				if (ctx.mode === "tui") {
 					await runInteractive(
 						ctx,
+						snapshot,
 						activeTools,
 						question,
-						`${ctx.model.provider}/${ctx.model.id}`,
+						`${snapshot.model!.provider}/${snapshot.model!.id}`,
 						pi.getSettings().hideThinkingBlock ?? false,
+						activeCleanups,
 					);
 				} else {
-					await runHeadless(ctx, activeTools, question);
+					await runHeadless(snapshot, activeTools, question, activeCleanups);
 				}
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
-				if (ctx.hasUI) ctx.ui.notify(`btw failed: ${message}`, "error");
-				else process.stderr.write(`[btw] ${message}\n`);
+				try {
+					if (ctx.hasUI) {
+						ctx.ui.notify(`btw failed: ${message}`, "error");
+						return;
+					}
+				} catch {
+					// Main session ctx was invalidated during teardown.
+					return;
+				}
+				process.stderr.write(`[btw] ${message}\n`);
 			}
 		},
 	});

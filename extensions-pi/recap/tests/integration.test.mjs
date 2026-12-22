@@ -724,3 +724,99 @@ test(
 		assert.deepEqual(errors, []);
 	},
 );
+
+test(
+	"aborted turn, manual /name, and direct session.dispose() safely cancel in-flight recap and never crash render",
+	{ skip: !sdkPath },
+	async (t) => {
+		const sdk = await import(pathToFileURL(sdkPath).href);
+		const root = mkdtempSync(join(tmpdir(), "pi-recap-abort-lifecycle-"));
+		const cwd = join(root, "workspace");
+		const agentDir = join(root, "agent");
+		const sessionDir = join(root, "sessions");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(sessionDir, { recursive: true });
+		writeFileSync(
+			join(agentDir, "utility-model.json"),
+			`${JSON.stringify({ model: "fastprov/fast-mini", thinkingLevel: "low" })}\n`,
+		);
+
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		let session;
+		t.after(() => {
+			session?.dispose?.();
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			rmSync(root, { recursive: true, force: true });
+		});
+
+		const loader = new sdk.DefaultResourceLoader({
+			cwd,
+			agentDir,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			additionalExtensionPaths: [utilityExtPath, recapExtPath],
+		});
+		await loader.reload();
+
+		const manager = sdk.SessionManager.create(cwd, sessionDir);
+		session = (await sdk.createAgentSession({ cwd, agentDir, resourceLoader: loader, sessionManager: manager }))
+			.session;
+
+		const signals = [];
+		let releaseRecap;
+		installFakeUtilityStream(session, async ({ streamOptions }) => {
+			signals.push(streamOptions?.signal);
+			await new Promise((resolve) => {
+				releaseRecap = resolve;
+				streamOptions?.signal?.addEventListener("abort", resolve, { once: true });
+			});
+			return "<name>Stale Auto Title</name>\n<description>Should never apply.</description>";
+		});
+
+		const harness = createHarnessUi();
+		const errors = [];
+		await session.bindExtensions({
+			uiContext: harness.ui,
+			mode: "tui",
+			onError: (err) => errors.push(err.error),
+		});
+
+		const editor = harness.editorFactory(
+			{ terminal: { rows: 24, cols: 80 }, requestRender: () => {} },
+			{ borderColor: (s) => s, selectList: {} },
+			{ matches: () => false, getKeys: () => [] },
+		);
+
+		// Start auto-recap on first user prompt, then abort the turn (Escape / /q pre-shutdown).
+		manager.appendMessage({ role: "user", content: [{ type: "text", text: "Accidental prompt" }], timestamp: Date.now() });
+		await session.extensionRunner.emit({ type: "turn_start", turnIndex: 0, timestamp: Date.now() });
+		await waitFor(() => signals.length === 1);
+		await session.extensionRunner.emit({ type: "agent_settled", aborted: true });
+		assert.equal(signals[0].aborted, true, "aborted turn cancels in-flight auto-recap");
+		releaseRecap?.();
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(manager.getSessionName(), undefined, "cancelled recap must not write stale title");
+
+		// Explicit /name while a manual /recap is in flight cancels the recap rather than getting overwritten.
+		const recapCmd = session.extensionRunner.getCommand("recap");
+		void recapCmd.handler("", session.extensionRunner.createCommandContext());
+		await waitFor(() => signals.length === 2);
+		session.setSessionName("User Custom Title");
+		await waitFor(() => signals[1].aborted === true);
+		releaseRecap?.();
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(manager.getSessionName(), "User Custom Title");
+
+		// Direct session.dispose() invalidates pi & ctx without emitting session_shutdown: editor.render() must never throw.
+		session.dispose();
+		session = undefined;
+		assert.doesNotThrow(() => editor.render(70));
+		assert.deepEqual(errors, []);
+	},
+);

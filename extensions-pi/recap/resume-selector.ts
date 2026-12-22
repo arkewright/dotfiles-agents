@@ -1094,6 +1094,7 @@ export class RecapSessionSelectorComponent extends Container implements Focusabl
 	private mode: "list" | "rename" = "list";
 	private readonly renameInput = new Input();
 	private renameTargetPath: string | null = null;
+	private disposed = false;
 
 	private _focused = false;
 	get focused(): boolean {
@@ -1192,7 +1193,9 @@ export class RecapSessionSelectorComponent extends Container implements Focusabl
 			this.enterRenameMode(sessionPath, session?.name);
 		};
 		this.sessionList.onDeleteSession = async (sessionPath) => {
+			if (this.disposed) return;
 			const result = await deleteSessionFile(sessionPath);
+			if (this.disposed) return;
 			if (result.ok) {
 				if (this.currentSessions) {
 					this.currentSessions = this.currentSessions.filter((s) => s.path !== sessionPath);
@@ -1211,7 +1214,7 @@ export class RecapSessionSelectorComponent extends Container implements Focusabl
 					3000,
 				);
 			}
-			this.requestRender();
+			if (!this.disposed) this.requestRender();
 		};
 
 		void this.loadScope("current");
@@ -1222,6 +1225,7 @@ export class RecapSessionSelectorComponent extends Container implements Focusabl
 	}
 
 	dispose(): void {
+		this.disposed = true;
 		this.header.clearStatusTimeout();
 		this.cancelLoads();
 	}
@@ -1289,6 +1293,7 @@ export class RecapSessionSelectorComponent extends Container implements Focusabl
 	}
 
 	private async confirmRename(value: string): Promise<void> {
+		if (this.disposed) return;
 		const next = value.trim();
 		if (!next) return;
 		const target = this.renameTargetPath;
@@ -1299,9 +1304,13 @@ export class RecapSessionSelectorComponent extends Container implements Focusabl
 		}
 		try {
 			await renameSession(target, next);
-			await this.refreshSessionsAfterMutation();
+			if (!this.disposed) {
+				await this.refreshSessionsAfterMutation();
+			}
 		} finally {
-			this.exitRenameMode();
+			if (!this.disposed) {
+				this.exitRenameMode();
+			}
 		}
 	}
 
@@ -1319,6 +1328,7 @@ export class RecapSessionSelectorComponent extends Container implements Focusabl
 	}
 
 	private async loadScope(scope: SessionScope): Promise<void> {
+		if (this.disposed) return;
 		if (scope === "current" ? this.currentLoad : this.allLoad) return;
 		const showCwd = scope === "all";
 		const controller = new AbortController();
@@ -1464,8 +1474,17 @@ export async function openRecapResumeSelector(
 
 	const currentFile = ctx.sessionManager.getSessionFile();
 	const currentPathKey = currentFile ? getSessionPathKey(currentFile) : undefined;
-	const getLiveDescription = (): string | undefined =>
-		getLatestRecap(ctx.sessionManager.getEntries())?.description || undefined;
+	const getLiveDescription = (): string | undefined => {
+		try {
+			const entries =
+				typeof ctx.sessionManager.getBranch === "function"
+					? ctx.sessionManager.getBranch()
+					: ctx.sessionManager.getEntries();
+			return getLatestRecap(entries)?.description || undefined;
+		} catch {
+			return undefined;
+		}
+	};
 
 	const wrapLoader = (
 		rawLoader: (
@@ -1533,6 +1552,15 @@ export async function openRecapResumeSelector(
 	});
 
 	if (selectedPath) {
-		await ctx.switchSession(selectedPath);
+		let alive = false;
+		try {
+			void ctx.hasUI;
+			alive = true;
+		} catch {
+			alive = false;
+		}
+		if (alive) {
+			await ctx.switchSession(selectedPath);
+		}
 	}
 }

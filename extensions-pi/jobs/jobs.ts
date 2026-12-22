@@ -20,6 +20,7 @@ import {
 	openSync,
 	readFileSync,
 	readSync,
+	renameSync,
 	rmdirSync,
 	rmSync,
 	statSync,
@@ -220,15 +221,26 @@ export interface RegistryOwner {
 	isAlive: () => boolean;
 }
 
+export interface PendingJobNotification {
+	sessionId?: string;
+	text: string;
+}
+
 interface Registry {
 	jobs: Map<string, Job>;
 	files: Set<string>;
 	lingeringGroups: Set<number>;
+	activeControlCleanups: Set<() => void>;
+	exitCleanups: Set<() => void>;
 	tmux: TmuxSessionInfo | undefined;
 	tmuxWindows: Set<string>;
 	tmuxQueue: Promise<unknown>;
 	/** Active primary session owner so secondary in-process sessions (e.g. /btw) never hijack callbacks. */
 	owner: RegistryOwner | undefined;
+	/** Active primary session ID for scoping cross-session notifications. */
+	activeSessionId: string | undefined;
+	/** Notifications buffered while `/reload` is rebinding the extension runtime. */
+	pendingNotifications: PendingJobNotification[];
 	/** Active `job_watch` count preserved across `/reload`. */
 	activeWatchers: number;
 	/** Parent job dir captured on child Pi startup so grandchild commands do not inherit `PI_JOB_DIR`. */
@@ -245,10 +257,14 @@ export const registry: Registry = ((globalThis as { __piJobs?: Registry }).__piJ
 		jobs: new Map(),
 		files: new Set(),
 		lingeringGroups: new Set(),
+		activeControlCleanups: new Set(),
+		exitCleanups: new Set(),
 		tmux: undefined,
 		tmuxWindows: new Set(),
 		tmuxQueue: Promise.resolve(),
 		owner: undefined,
+		activeSessionId: undefined,
+		pendingNotifications: [],
 		activeWatchers: 0,
 		parentJobDir: undefined,
 		notify: () => {},
@@ -268,6 +284,9 @@ registry.tmuxWindows ??= new Set();
 registry.tmuxQueue ??= Promise.resolve();
 registry.activeWatchers ??= 0;
 registry.onChange ??= () => {};
+registry.activeControlCleanups ??= new Set();
+registry.exitCleanups ??= new Set();
+registry.pendingNotifications ??= [];
 
 registry.onExit = () => {
 	for (const job of registry.jobs.values()) {
@@ -275,6 +294,18 @@ registry.onExit = () => {
 		job.kill();
 	}
 	for (const pgid of registry.lingeringGroups) killGroup(pgid);
+	for (const cleanupControl of [...registry.activeControlCleanups]) {
+		try {
+			cleanupControl();
+		} catch {}
+	}
+	registry.activeControlCleanups.clear();
+	for (const cleanup of [...registry.exitCleanups]) {
+		try {
+			cleanup();
+		} catch {}
+	}
+	registry.exitCleanups.clear();
 
 	const tmux = registry.tmux;
 	if (tmux) {
@@ -428,6 +459,9 @@ async function openTmuxWindow(options: {
 			}
 		}
 
+		// Track immediately so an abrupt exit while applying window options still cleans up this window.
+		registry.tmuxWindows.add(windowId);
+
 		// Configure per-window options only (never mutate the user's whole tmux session).
 		for (const [opt, val] of [
 			["automatic-rename", "off"],
@@ -439,7 +473,6 @@ async function openTmuxWindow(options: {
 		}
 		await runTmux(["select-pane", "-t", windowId, "-T", options.windowName], session.socket).catch(() => {});
 
-		registry.tmuxWindows.add(windowId);
 		return { session, windowId };
 	});
 }
@@ -505,11 +538,13 @@ async function startControlServer(dir: string): Promise<ControlServerHandle> {
 
 	let activeSocket: Socket | undefined;
 	const closeServer = () => {
+		registry.activeControlCleanups.delete(closeServer);
 		try {
 			server.close();
 		} catch {}
 		unlinkSock();
 	};
+	registry.activeControlCleanups.add(closeServer);
 
 	const waitForRunner = (spec: Record<string, unknown>) =>
 		new Promise<{ pid: number; runnerPid?: number; control: ControlHandle }>((resolve, reject) => {
@@ -642,6 +677,7 @@ export class Job {
 	readonly tmuxSession: string;
 	readonly tmuxWindowId: string;
 	readonly tmuxSocket: string | undefined;
+	readonly sessionId: string | undefined;
 	/** Set once the model has been given the final status, so completion is not delivered twice. */
 	observed = false;
 	/** Live `job_watch` subscriptions; while any is active it owns the job's exit notification. */
@@ -672,6 +708,7 @@ export class Job {
 			tmuxSession: string;
 			tmuxWindowId: string;
 			tmuxSocket?: string;
+			sessionId?: string;
 			timeoutSeconds?: number;
 			reapGroup?: boolean;
 		},
@@ -688,6 +725,7 @@ export class Job {
 		this.tmuxSession = options.tmuxSession;
 		this.tmuxWindowId = options.tmuxWindowId;
 		this.tmuxSocket = options.tmuxSocket;
+		this.sessionId = options.sessionId;
 
 		if (options.timeoutSeconds !== undefined && Number.isFinite(options.timeoutSeconds) && options.timeoutSeconds > 0) {
 			this.deadlineAt = this.startedAt + options.timeoutSeconds * 1000;
@@ -822,10 +860,14 @@ export class Job {
 		this.name = sanitized;
 		this.nameVersion++;
 		registry.files.add(this.namePath);
+		const tmpPath = `${this.namePath}.tmp.${process.pid}`;
 		try {
-			writeFileSync(this.namePath, `${sanitized}\n`);
+			writeFileSync(tmpPath, `${sanitized}\n`, { mode: 0o600 });
+			renameSync(tmpPath, this.namePath);
 		} catch {
-			// Best-effort companion file update.
+			try {
+				rmSync(tmpPath, { force: true });
+			} catch {}
 		}
 		renameTmuxWindowSync(this.tmuxWindowId, sanitized, this.tmuxSocket);
 		registry.onChange();
@@ -888,6 +930,7 @@ export interface StartJobOptions {
 	shell?: ShellConfig;
 	env?: NodeJS.ProcessEnv;
 	name?: string;
+	sessionId?: string;
 	timeoutSeconds?: number;
 	/** Kill the job's process group when its shell exits. */
 	reapGroup?: boolean;
@@ -962,6 +1005,7 @@ export async function startJob(options: StartJobOptions): Promise<Job> {
 			tmuxSession: opened.session.sessionName,
 			tmuxWindowId: opened.windowId,
 			tmuxSocket: opened.session.socket,
+			sessionId: options.sessionId,
 			timeoutSeconds: options.timeoutSeconds,
 			reapGroup: options.reapGroup,
 		});
