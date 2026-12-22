@@ -22,7 +22,7 @@ Node.js: `npx -y` instead of `npm i -g`.
 
 - Resolve computable questions yourself. Ask the user for intent, tacit context, or authority only when investigation cannot supply the answer.
 
-- Delegate a self-contained survey to subagent when it would require at least three tool calls whose intermediate results will not be reused. For example, conducting an initial review of an unfamiliar, multi-component repository. Keep decisions and edits in the main thread; return the verdict and supporting evidence.
+- **Delegate low-SNR multi-step work**: Keep the main thread for decisions, edits, and `<=5`-call targeted lookups. When a self-contained subtask needs `>=5` tedious, independent, or noisy steps whose raw traces bloat context while only the distilled takeaway matters (e.g., cross-module sweeps, test/log triage, git/CLI probing, repetitive checks), use `subagents` upfront and fan out <=5 non-mutating subagents to return verdicts + evidence—even when later edits will re-read the hits.
 
 - Before extending a list, table, enum, recipe, or local convention, inspect 2–3 siblings and match their structure, length, and register.
 
